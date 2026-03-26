@@ -354,6 +354,8 @@ async def holder(priority):
         print(f"preempted by {exc.by} (priority={exc.priority})")
 ```
 
+In LiteLayer2, `DSLitePriorityResource` raises `DSLiteResourcePreempted` instead (see [Section 6.7](#67-lite-equivalents)).
+
 When a higher-priority request cannot be satisfied from the free pool, lower-priority holders are preempted one by one (largest numeric priority first, i.e. weakest holder first) until enough resource is freed.
 
 `DSMutex` is a special case of `DSPriorityResource` with `capacity=1`:
@@ -459,6 +461,7 @@ APIs are identical to `DSQueue` and `DSResource` (`gput`, `gget`, `put_nowait`, 
 
 - No `tx_nempty` / `tx_nfull` / `tx_changed` endpoints (no pubsub observers).
 - No condition parameter on `get` (all gets accept any head item).
+- A preemption on `DSLitePriorityResource` raises `DSLiteResourcePreempted` (`from dssim.lite import DSLiteResourcePreempted`), not `DSResourcePreempted`. It has the same attributes (`resource`, `by`, `owner`, `priority`, `amount`), but `except DSResourcePreempted` does not catch it.
 - Lower dispatch overhead in benchmarks (typically 2–5× faster in contended scenarios).
 
 Use `DSLiteQueue` when you do not need monitoring endpoints, conditional gets, or custom notifier policies.
