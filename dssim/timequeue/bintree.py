@@ -32,17 +32,6 @@ ElementType = Tuple[ISubscriber, Union[EventType, ISubscriber]]
 HEAP_SCAN_LIMIT = 64
 
 
-def _heap_remove(heap: List[TimeType], i: int) -> None:
-    '''Remove heap[i] in O(log n), keeping the heap invariant.'''
-    # Moving the ancestors of i one level down along the path keeps the
-    # invariant and leaves the root value twice: pop one copy.
-    while i:
-        parent = (i - 1) >> 1
-        heap[i] = heap[parent]
-        i = parent
-    heappop(heap)
-
-
 class _VoidSubscriber:
     ''' Sentinel subscriber returned by get0() when the queue is empty. '''
     def send(self, event: EventType) -> None:
@@ -159,11 +148,19 @@ class TQBinTree(ITimeQueue):
         buckets = self._buckets
         del buckets[time]
         heap = self._heap
-        if heap and len(heap) <= HEAP_SCAN_LIMIT and heap[0] != time:
-            try:
-                _heap_remove(heap, heap.index(time))
-            except ValueError:
-                pass
+        if len(heap) <= HEAP_SCAN_LIMIT:
+            # Removed and re-heapified at C speed: cheaper than a Python sift for
+            # the few keys of a small heap, which never needs the rebuild below.
+            if heap and heap[0] != time:
+                try:
+                    heap.remove(time)
+                except ValueError:
+                    pass
+                else:
+                    heapify(heap)
+            while heap and heap[0] not in buckets:
+                heappop(heap)
+            return
         while heap and heap[0] not in buckets:
             heappop(heap)
         if len(heap) > 2 * len(buckets) + 64:
