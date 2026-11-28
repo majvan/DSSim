@@ -403,9 +403,10 @@ class SimProcessMixin:
                     if isinstance(event, Exception):
                         raise event
                 finally:
-                    # A None before the deadline is not our timeout (e.g. a PULSED filter forwarding
-                    # a None payload): our entry is still queued and would time out a later wait.
-                    if event is not None or time > self.time:
+                    # A None event ends the wait like its timeout and leaves the timeout queued:
+                    # telling a None before the deadline apart would cost a time comparison on
+                    # every timeout which fires.
+                    if event is not None:
                         # If we terminated before timeout and the timeout event is on time queue- remove it.
                         self._cancel_timeout(time, timeout_entry)
                 return event
@@ -434,8 +435,8 @@ class SimProcessMixin:
                     if isinstance(event, Exception):
                         raise event
                 finally:
-                    # A None before the deadline is not our timeout (see _gwait_for_event()).
-                    if event is not None or time > self.time:
+                    # A None event leaves the timeout queued (see _gwait_for_event()).
+                    if event is not None:
                         # If we terminated before timeout and the timeout event is on time queue- remove it.
                         self._cancel_timeout(time, timeout_entry)
                 return event

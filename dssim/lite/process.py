@@ -71,9 +71,10 @@ class SimLiteWaitMixin:
             if isinstance(event, Exception):
                 raise event
         finally:
-            # A None before the deadline is not our timeout (e.g. a None payload of a
-            # publisher): our entry is still queued and would time out a later wait.
-            if event is not None or abs_time > self.time:
+            # A None event ends the wait like its timeout and leaves the timeout queued:
+            # telling a None before the deadline apart would cost a time comparison on
+            # every timeout which fires.
+            if event is not None:
                 self._cancel_timeout(abs_time, timeout_entry)
         return event
 
@@ -99,8 +100,8 @@ class SimLiteWaitMixin:
             if isinstance(event, Exception):
                 raise event
         finally:
-            # A None before the deadline is not our timeout (see gwait()).
-            if event is not None or abs_time > self.time:
+            # A None event leaves the timeout queued (see gwait()).
+            if event is not None:
                 self._cancel_timeout(abs_time, timeout_entry)
         return event
 

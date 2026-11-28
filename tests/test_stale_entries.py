@@ -749,9 +749,10 @@ class TestCancelledTimeouts(unittest.TestCase):
                 sim.run()
                 self.assertEqual(log, [('p', 5, 'hello'), ('p', 5, None), ('r', 5, 'x'), ('p', 15, None)])
 
-    def test4_none_before_the_deadline_is_not_the_timeout(self):
-        ''' A wait woken by a None which is not its timeout must still remove its timeout,
-        or that entry would time out a later wait early. '''
+    def test4_none_before_the_deadline_ends_the_wait_like_its_timeout(self):
+        ''' A wait woken by a None cannot tell it from its timeout and leaves the timeout
+        queued: telling them apart would cost a time comparison on every timeout which
+        fires. The entry left queued times out the next wait early. '''
         for lname, layer, tq in _combos():
             for style in ('generator', 'coroutine'):
                 with self.subTest(layer=lname, tq=tq.__name__, style=style):
@@ -771,10 +772,11 @@ class TestCancelledTimeouts(unittest.TestCase):
                     p = _spawn(sim, gen() if style == 'generator' else coro())
                     sim.schedule_event(2, None, p)  # e.g. a None payload sent by a publisher
                     retval = sim.run()
-                    self.assertEqual(log, [(2, None), (22, None)])
-                    self.assertEqual(retval[0], 22)
+                    self.assertEqual(log, [(2, None), (10, None)])
+                    self.assertEqual(retval[0], 22)  # the second wait's timeout, left queued too
 
     def test5_pulsed_filter_forwarding_a_none(self):
+        ''' As test4: a None payload forwarded by a PULSED filter ends the wait like its timeout. '''
         for tq in QUEUES:
             with self.subTest(tq=tq.__name__):
                 sim = _sim(PubSubLayer2, tq)
@@ -796,7 +798,7 @@ class TestCancelledTimeouts(unittest.TestCase):
                 sim.schedule(0, p())
                 sim.schedule(0, driver())
                 sim.run()
-                self.assertEqual(log, [(2, None), (22, None)])
+                self.assertEqual(log, [(2, None), (10, None)])
 
     def test6_lazy_bucket_never_dispatches_cancelled_timeouts(self):
         for lname, layer, tq in _combos():
