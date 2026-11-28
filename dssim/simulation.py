@@ -16,9 +16,12 @@ The file provides basic logic to run the simulation and supported methods.
 '''
 import sys
 import inspect
+import weakref
 from functools import wraps
-from typing import List, Any, Union, Tuple, Callable, Generator, Coroutine, Optional, Iterator, TYPE_CHECKING
+from types import CoroutineType, GeneratorType
+from typing import List, Any, Union, Tuple, Callable, Generator, Coroutine, Optional, Iterator, Set, TYPE_CHECKING
 from dssim.timequeue import TQBinTree, NowQueue, ITimeQueue
+from dssim.timequeue.base import compacted, holds_subscriber, remove_identical, remove_same
 from dssim.base import NumericType, TimeType, EventType, EventRetType, DSComponentSingleton, ISubscriber, IFuture
 from dssim.pubsub import SimPubsubMixin
 from dssim.pubsub.future import SimFutureMixin
@@ -194,6 +197,9 @@ class DSSimulation(DSComponentSingleton):  # basic schedule() for plain ISubscri
         self.num_events: int = 0
         # By default, we use fake subscriber. It will be rewritten on the first 
         self.pid: ISubscriber = void_subscriber
+        # Weak references to the raw coroutines which returned: send_object() drops the
+        # events left for them (see _returned()).
+        self._returned_coroutines: Set[weakref.ref] = set()
 
     def compute_time(self, time: TimeType) -> NumericType:
         ''' Convert absolute time value to a relative timeout from now. '''
@@ -221,11 +227,11 @@ class DSSimulation(DSComponentSingleton):  # basic schedule() for plain ISubscri
             retval = subscriber.send(event)
         except StopIteration as exc:
             if isinstance(subscriber, IFuture):
-                # IFuture.finish() is responsible for sim.cleanup(self).
+                # IFuture.finish() is responsible for the cleanup (see DSProcess.finish()).
                 retval = subscriber.finish(exc.value)
             else:
                 retval = exc.value
-                self.cleanup(subscriber)
+                self._returned(subscriber)
         except ValueError as exc:
             if isinstance(subscriber, IFuture):
                 retval = subscriber.fail(exc)
@@ -233,6 +239,25 @@ class DSSimulation(DSComponentSingleton):  # basic schedule() for plain ISubscri
             if 'generator already executing' in str(exc) and not _exiting:
                 _exiting = True
                 print_cyclic_signal_exception(exc)
+            raise
+        except RuntimeError:
+            # A raw coroutine which returned refuses every send() ("cannot reuse already
+            # awaited coroutine"): an event left queued for it is dropped (see _returned()).
+            # Any other RuntimeError propagates, as any other exception does (below).
+            if subscriber.__class__ is not CoroutineType or weakref.ref(subscriber) not in self._returned_coroutines:
+                if hasattr(subscriber.__class__, '_cleanup_on_finish'):
+                    subscriber._cleanup_on_finish = True
+                raise
+            retval = None
+        except BaseException:
+            # A process out of which an exception propagated did not return: its generator /
+            # coroutine may have died of it, and the event which finishes it later must clean
+            # it up (see DSProcess.finish()). Only classes declaring the flag get it. Mere
+            # attribute access - for DSSim's classes, generators and coroutines no Python
+            # function runs - so at the recursion limit the exception is not replaced by a
+            # RecursionError.
+            if hasattr(subscriber.__class__, '_cleanup_on_finish'):
+                subscriber._cleanup_on_finish = True
             raise
         finally:
             self.pid = pid
@@ -251,6 +276,32 @@ class DSSimulation(DSComponentSingleton):  # basic schedule() for plain ISubscri
         self.now_queue.append((subscriber, event))
 
     def cleanup(self, subscriber: ISubscriber = None) -> None:
+        ''' Remove every event queued for `subscriber` (default: the running process)
+        and reset its condition, if it has one.
+
+        This runs when a subscriber terminates in any other way than by returning:
+        fail(), abort(), a DSFuture (or DSCircuit) finishing, finish() called on a
+        process whose generator is still suspended (e.g. by another process), and
+        the termination of a process out of which an exception propagated before.
+        It looks at every queued event (at C speed) first, so it is O(queue
+        length): many such terminations while many events are queued - e.g. many
+        futures finished by set_result() - still add up to O(n^2), at C speed.
+
+        A process (DSProcess, DSLiteProcess) or a raw generator / coroutine which
+        returns normally is not cleaned up, which keeps its termination O(1) however
+        many events are pending. What the simulation queued on its behalf is gone
+        already: each wait removes its timeout (unless a None woke it in the time
+        step of its deadline, ahead of its own timeout), a timeout context its
+        exception, and the start-up entry goes on termination. Any other event
+        still queued for it - sent by other code, or scheduled by the process for
+        itself - stays queued and is ignored when delivered. Until then such events
+        count in event_count() and keep the subscriber referenced, and a live event
+        due at an equal time joins the time slot such an event made, so sim.time
+        takes the type of that event's time (e.g. 3.0 or Fraction(3) instead of 3).
+        Delivered, they count in num_events, the last of them can be the time run()
+        returns, and run(future=m) stops on a marker m addressed to such a process.
+        Call sim.cleanup(process) to remove them right away.
+        '''
         subscriber = subscriber or self.pid
         # The subscriber has finished.
         # We make a cleanup of a waitable condition. There is still waitable condition kept
@@ -259,9 +310,66 @@ class DSSimulation(DSComponentSingleton):  # basic schedule() for plain ISubscri
         # Reset the condition if the subscriber supports it
         if hasattr(subscriber, 'reset_cond'):
             subscriber.reset_cond()
-        # Remove all the events for this subscriber
-        self.now_queue = NowQueue(item for item in self.now_queue if item[0] is not subscriber)
+        # Remove all the events for this subscriber. This runs on the terminations
+        # listed above, when normally nothing is queued for it any more (stale wait
+        # timeouts are removed one by one), so the queues are edited only after a
+        # C-speed look found something to remove. That look still visits every
+        # queued event: such a termination costs O(n) in the number of queued
+        # events (tens of ns each), as events queued for the subscriber by other
+        # code are not tracked - which would cost on every scheduled event.
+        if holds_subscriber(self.now_queue, subscriber):
+            self.now_queue = NowQueue(item for item in compacted(self.now_queue) if item[0] is not subscriber)
         self.time_queue.delete_sub(subscriber)
+
+    def _returned(self, subscriber: ISubscriber) -> None:
+        ''' `subscriber`, which is not an IFuture, raised StopIteration: a raw generator
+        or coroutine returned (a generator raises it again for every later event).
+
+        As for a process which returned, the queues are not searched (see cleanup()):
+        the events left for it are delivered later and ignored - a generator raises
+        StopIteration again, and send_object() drops the RuntimeError of a coroutine
+        recorded here. Any other subscriber is cleaned up. A generator which ended
+        by an exception earlier is not told apart: the StopIteration a later event
+        gets from it counts as its return.
+
+        A coroutine is recorded by a weak reference which removes itself when the
+        coroutine is gone. Looking it up runs no Python code, so at the recursion
+        limit the check in send_object() does not turn the RuntimeError of another
+        coroutine into a RecursionError.
+        '''
+        cls = subscriber.__class__
+        if cls is CoroutineType:
+            returned = self._returned_coroutines
+            returned.add(weakref.ref(subscriber, returned.discard))
+        elif cls is not GeneratorType:
+            self.cleanup(subscriber)
+
+    def _cancel_timeout(self, time: TimeType, entry: Tuple[ISubscriber, EventType]) -> None:
+        ''' Remove the timeout `entry` - the very tuple queued for absolute `time` -
+        of a wait which ended before the timeout fired.
+
+        Only the bucket at `time` is touched, which makes this O(1) amortized:
+        rebuilding the whole queue (O(n) per cancelled timeout) made many waiting
+        processes O(n^2).
+        '''
+        if time > self.time:
+            self.time_queue.cancel_element(time, entry)
+        elif not self.time_queue.remove_element(time, entry, True) and time == self.time:
+            # Woken in the time step of the deadline, after the bucket was popped for
+            # dispatch: the entry is in now_queue and must not reach the next wait
+            # as a spurious timeout.
+            remove_identical(self.now_queue, entry)
+
+    def _unschedule(self, time: TimeType, element: Tuple[ISubscriber, EventType]) -> None:
+        ''' Remove one element made of the same objects as `element` which was
+        queued for absolute `time` and became stale.
+
+        Only the bucket at `time` is searched. When that bucket has already been
+        popped for dispatch (deadline in the current time step), the element is
+        looked for in now_queue: it must not reach its subscriber any more.
+        '''
+        if not self.time_queue.remove_element(time, element) and time == self.time:
+            remove_same(self.now_queue, element)
 
     def run(self, until: TimeType = float('inf'), future: EventType = object()) -> Tuple[float, int]:
         ''' This is the simulation machine. In a loop it takes first event and process it.

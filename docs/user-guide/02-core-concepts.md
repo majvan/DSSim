@@ -61,6 +61,11 @@ The time queue is the engine's memory. Every scheduled event is stored as a `(ti
 - Insert: O(log n) search into a sorted list of time buckets.
 - Pop: O(1) removal of the front bucket.
 - Zero-time events bypass the sorted structure and are always drained before advancing time.
+- Timeout of a wait that ends early (the process got its event before the deadline): removed from its own bucket, O(1) amortized.
+- Termination of a process which returns normally: O(1), the queues are not searched; events still queued for it are delivered later and ignored (see [Events still queued at termination](05-processes.md#events-still-queued-at-termination)).
+- Any other termination (`fail()`, `abort()`, a future finishing, ...): everything still queued for the subscriber is removed. Finding that takes one pass over all queued events at C speed (tens of nanoseconds per event), so with many thousands of events pending, frequent terminations of this kind dominate the run time.
+
+Times of different numeric types that compare equal (`3` and `3.0`, or a `Fraction`) share a bucket. `sim.time` then takes the type of the time the bucket was created with. With `TQBinTree` it can also take the type of an equal deadline cancelled earlier, when that was cancelled while more than 64 distinct times were pending. Use one numeric type for all times if the type of `sim.time` matters.
 
 Nothing at this layer knows about processes, publishers, or routing. It is a pure scheduling primitive.
 

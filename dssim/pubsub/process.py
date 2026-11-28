@@ -16,12 +16,12 @@ This file implements process for simulation + functionality required in
 the applications using processes.
 '''
 from __future__ import annotations
-from typing import Any, Tuple, Union, Optional, Generator, Coroutine, Iterator, Callable, TypeVar, TYPE_CHECKING
+from typing import Any, List, Tuple, Union, Optional, Generator, Coroutine, Iterator, Callable, TypeVar, TYPE_CHECKING
 from types import TracebackType
 from contextlib import contextmanager
 from functools import wraps
 import inspect
-from dssim.base import TimeType, EventType, EventRetType, SignalMixin, ISubscriber
+from dssim.base import TimeType, EventType, EventRetType, SignalMixin, ISubscriber, is_closed
 from dssim.pubsub.base import CondType, AlwaysFalse, AlwaysTrue, DSAbortException, DSTransferableCondition, SubscriberMetadata, TestObject
 from dssim.pubsub.pubsub import DSSub, DSCallback, TrackEvent, DSPub
 from dssim.pubsub.future import DSFuture
@@ -76,6 +76,12 @@ class DSProcess(DSFuture, SignalMixin):
         '''
         def __init__(self, process: 'DSProcess') -> None:
             self._process = process
+            # Where the start-up event is queued (set by DSProcess.schedule()) and
+            # whether it was delivered: a process terminating before its start-up
+            # removes exactly that entry instead of scanning the time queue, and
+            # after start-up there is nothing to remove.
+            self.queued_at: Optional[TimeType] = None
+            self.fired = False
             super().__init__(sim=process.sim, cond=AlwaysTrue)
 
         def send(self, event: EventType) -> EventRetType:
@@ -84,6 +90,8 @@ class DSProcess(DSFuture, SignalMixin):
             The event payload is ignored intentionally. Bootstrap always
             primes the generator with None to satisfy Python generator rules.
             '''
+            if event is _StartProcess:
+                self.fired = True  # our queued entry; a manual kick (send(None)) leaves it queued
             p = self._process
             if p._started:
                 return None  # already initialized — no-op (idempotent guard)
@@ -94,6 +102,11 @@ class DSProcess(DSFuture, SignalMixin):
             # instead of for DSProcess. Routing through sim.send_object(p, _StartProcess)
             # switches pid context to the process and then restores it safely.
             return p.sim.send_object(p, _StartProcess)
+
+    # Set by abort() and by DSSimulation.send_object() when an exception propagated out
+    # of send(): the process did not end by returning, so its termination which follows
+    # removes everything still queued for it (see finish()).
+    _cleanup_on_finish = False
 
     def __init__(self, generator: Union[Generator, Coroutine], *args: Any, **kwargs: Any) -> None:
         ''' Initializes DSProcess. The input has to be a generator function. '''
@@ -289,6 +302,7 @@ class DSProcess(DSFuture, SignalMixin):
             # rebinds to the steady-state _send_started path.
             self._send_impl = self._send_scheduled_start
             self.sim.schedule_event(time, _StartProcess, self._starter)
+            self._starter.queued_at = self.sim.time + time  # as schedule_event() computes it
         return self
 
     def abort(self, exc: Optional[Exception] = None) -> None:
@@ -299,7 +313,11 @@ class DSProcess(DSFuture, SignalMixin):
         as failed — no generator code ever runs.  If the process has already
         started, the base-class behaviour applies (send DSAbortException into
         the running generator).
+
+        Whenever the process terminates afterwards - also by returning after it
+        caught the exception - everything still queued for it is removed.
         '''
+        self._cleanup_on_finish = True
         if not self.started():
             if exc is None:
                 exc = DSAbortException(self)
@@ -317,20 +335,46 @@ class DSProcess(DSFuture, SignalMixin):
         return self._finished
 
     def _cleanup_starter(self) -> None:
-        if self._starter is not None:
-            self.sim.time_queue.delete_sub(self._starter)
+        starter = self._starter
+        if starter is not None:
             self._starter = None
+            if not starter.fired and starter.queued_at is not None:
+                # Terminated before start-up (abort, manual kick): the entry may still
+                # be in its bucket. Like the former delete_sub(starter), an entry
+                # already popped into now_queue is left there (its delivery is a no-op).
+                self.sim.time_queue.remove_element(starter.queued_at, (starter, _StartProcess))
 
     def finish(self, value: EventType) -> EventType:
+        ''' Terminate the process with `value` (its return value when it returned).
+
+        A process which returned normally - its generator / coroutine has ended,
+        it was not aborted, no exception propagated out of it and it was not
+        finished before - is not cleaned up: the queues are not searched, so
+        terminating stays O(1) however many events are pending. What the
+        simulation queued on its behalf is gone already (a wait removes its
+        timeout, a timeout context its exception, and the start-up entry goes
+        here), but any other event still queued for it is delivered later and
+        ignored (see DSSimulation.cleanup()). Any other finish() - while the
+        generator is still suspended or running (e.g. called by another process),
+        after abort(), for a generator which died of an exception (see
+        DSSimulation.send_object()), or again - removes everything queued for the
+        process, as fail() always does.
+        '''
+        returned = not self._finished and not self._cleanup_on_finish and is_closed(self.generator)
         self._finished = True
         self.value = value
         self._cleanup_starter()
-        self.sim.cleanup(self)
+        if returned:
+            self.reset_cond()  # all that sim.cleanup() does besides purging the queues
+        else:
+            self.sim.cleanup(self)
         # The last event is the process itself. This enables to wait for a process as an asyncio's Future
         self._finish_tx.signal(self)
         return value
 
     def fail(self, exc: Exception) -> Exception:
+        ''' Terminate the process with the exception `exc`; everything still queued
+        for it is removed. '''
         self._finished = True
         self.exc = exc
         self._cleanup_starter()
@@ -348,10 +392,11 @@ class SimProcessMixin:
             time = float('inf')
         else:
             time = self.time + timeout
-        waiting_process = self.pid
         # Schedule the timeout to the time queue. The condition is only for higher performance.
         if time != float('inf'):
-            self.time_queue.add_element(time, (waiting_process, None))
+            # Keep the queued tuple: an early wake-up removes exactly it from its bucket.
+            timeout_entry = (self.pid, None)
+            self.time_queue.add_element(time, timeout_entry)
         event: EventType = True
         try:
             # Pass value to the feeder and wait for next event.
@@ -360,9 +405,11 @@ class SimProcessMixin:
             if isinstance(event, Exception):
                 raise event
         finally:
-            if event is not None and time != float('inf'):
+            # A None before the deadline is not our timeout (e.g. a PULSED filter forwarding
+            # a None payload): our entry is still queued and would time out a later wait.
+            if (event is not None or time > self.time) and time != float('inf'):
                 # If we terminated before timeout and the timeout event is on time queue- remove it.
-                self.time_queue.delete_val((waiting_process, None))
+                self._cancel_timeout(time, timeout_entry)
         return event
 
     async def _wait_for_event(self: Any, timeout: TimeType, val: EventRetType = None) -> EventType:
@@ -372,10 +419,11 @@ class SimProcessMixin:
             time = float('inf')
         else:
             time = self.time + timeout
-        waiting_process = self.pid
         # Schedule the timeout to the time queue. The condition is only for higher performance.
         if time != float('inf'):
-            self.time_queue.add_element(time, (waiting_process, None))
+            # Keep the queued tuple: an early wake-up removes exactly it from its bucket.
+            timeout_entry = (self.pid, None)
+            self.time_queue.add_element(time, timeout_entry)
         event: EventType = True
         try:
             # Pass value to the feeder and wait for next event.
@@ -384,9 +432,10 @@ class SimProcessMixin:
             if isinstance(event, Exception):
                 raise event
         finally:
-            if event is not None and time != float('inf'):
+            # A None before the deadline is not our timeout (see _gwait_for_event()).
+            if (event is not None or time > self.time) and time != float('inf'):
                 # If we terminated before timeout and the timeout event is on time queue- remove it.
-                self.time_queue.delete_val((waiting_process, None))
+                self._cancel_timeout(time, timeout_entry)
         return event
 
     def schedule(self: Any, time: TimeType, schedulable: 'SchedulableType') -> 'SchedulableType':
@@ -559,18 +608,46 @@ class DSTimeoutContext:
         self.time = time
         self.exc = exc
         self._interrupted: bool = False
+        # (sim.time, time, sim.pid) of each exception entry scheduled and not removed
+        # yet: schedule_event() queues (sim.pid, exc) at sim.time + time, so cleanup()
+        # looks into those buckets only. A reschedule() from another process records
+        # an entry of that process and leaves the owner's one queued, as before.
+        self._queued: List[Tuple[TimeType, TimeType, ISubscriber]] = []
         if time is not None:
-            self.sim.schedule_event(time, exc)
+            self._schedule(time)
+
+    def _schedule(self, time: TimeType) -> None:
+        sim = self.sim
+        self._queued.append((sim.time, time, sim.pid))
+        sim.schedule_event(time, self.exc)
 
     def reschedule(self, time: TimeType) -> None:
         self.cleanup()
         self.time = time
-        self.sim.schedule_event(time, self.exc)
+        self._schedule(time)
 
     def cleanup(self) -> None:
-        if self.time is not None:
-            self.sim.time_queue.delete_val((self.sim.pid, self.exc))
-    
+        ''' Remove the exception entries this context queued for the running process.
+
+        As the former sweep of the whole queue for (sim.pid, exc) did, it removes the
+        entries of the process running cleanup() - each from its own bucket - and
+        leaves those queued for other processes (by their reschedule()). Unlike the
+        sweep, it leaves the equal entries of other contexts sharing the exception
+        object, e.g. of the enclosing one of nested contexts created with the default
+        exc, whose timeout the sweep lost.
+        '''
+        if self.time is not None and self._queued:
+            sim = self.sim
+            pid, now = sim.pid, sim.time
+            kept = []
+            for scheduled_at, time, owner in self._queued:
+                at = scheduled_at + time
+                if owner is pid:
+                    sim._unschedule(at, (pid, self.exc))
+                elif at >= now:  # an earlier deadline has been dispatched already
+                    kept.append((scheduled_at, time, owner))
+            self._queued = kept
+
     def set_interrupted(self) -> None:
         self._interrupted = True
 

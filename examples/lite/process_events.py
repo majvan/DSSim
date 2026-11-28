@@ -125,4 +125,7 @@ if __name__ == '__main__':
     print(f'Simulation events: {sim.num_events}')
     assert 20 <= obj0.stat["success"] <= 50  # high probability to pass
     assert obj0.stat["tries"] == 1500002
-    assert 1559900 <= sim.num_events <= 1560100  # high probability to pass
+    # A timeout which is due in the very time step its wait ends early is no longer
+    # delivered later as a spurious timeout of the next wait: about 100 events fewer
+    # than before (and the same counts as SimPy, see parity/simpy/process_events_simpy.py).
+    assert 1559700 <= sim.num_events <= 1560100  # high probability to pass

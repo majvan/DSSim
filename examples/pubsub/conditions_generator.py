@@ -154,4 +154,4 @@ if __name__ == '__main__':
     proc = sim.schedule(0, demo_filtering())
     retval = sim.run()
     assert retval[0] == 79
-    assert retval[1] == 73
+    assert retval[1] == 76  # incl. fork, juice and tea, left queued when table_service returned (delivered, ignored)

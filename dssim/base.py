@@ -16,6 +16,7 @@ The base classes / intefaces / mixin for dssim framework.
 '''
 from __future__ import annotations
 from abc import ABC, abstractmethod
+from types import CoroutineType, GeneratorType
 from typing import Any, Tuple, Callable, Union, Optional, Generator, TYPE_CHECKING
 
 
@@ -46,6 +47,18 @@ class IFuture(ABC):
 
     @abstractmethod
     def fail(self, exc: Exception) -> Exception: ...
+
+
+def is_closed(schedulable: Any) -> bool:
+    ''' Whether the generator / coroutine `schedulable` has ended: it returned,
+    raised or was closed, so it has no frame any more (inspect's GEN_CLOSED /
+    CORO_CLOSED state). Anything else counts as not closed. '''
+    cls = schedulable.__class__
+    if cls is GeneratorType:
+        return schedulable.gi_frame is None
+    if cls is CoroutineType:
+        return schedulable.cr_frame is None
+    return False
 
 
 if TYPE_CHECKING:

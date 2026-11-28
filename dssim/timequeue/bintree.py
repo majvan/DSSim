@@ -16,13 +16,31 @@ Queue of events and logic around it.
 The queue class also maintains current absolute time.
 '''
 from typing import Deque, Dict, List, Optional, Tuple, Union
-from heapq import heappop, heappush
+from heapq import heapify, heappop, heappush
+from itertools import chain
 from dssim.base import EventType, ISubscriber
-from dssim.timequeue.base import ITimeQueue
+from dssim.timequeue.base import (
+    ITimeQueue, cancel_in_bucket, compacted, drop_subscriber, holds_subscriber, locate_subscriber, remove_from_bucket,
+)
 from collections import deque
 
 TimeType = float
 ElementType = Tuple[ISubscriber, Union[EventType, ISubscriber]]
+
+# The key of a dropped bucket is searched for and removed from heaps up to
+# this size (O(n) at C speed); larger heaps keep it as a stale key.
+HEAP_SCAN_LIMIT = 64
+
+
+def _heap_remove(heap: List[TimeType], i: int) -> None:
+    '''Remove heap[i] in O(log n), keeping the heap invariant.'''
+    # Moving the ancestors of i one level down along the path keeps the
+    # invariant and leaves the root value twice: pop one copy.
+    while i:
+        parent = (i - 1) >> 1
+        heap[i] = heap[parent]
+        i = parent
+    heappop(heap)
 
 
 class _VoidSubscriber:
@@ -64,7 +82,7 @@ class TQBinTree(ITimeQueue):
         Returns buckets sorted by time. Runtime code should use dedicated
         methods on TimeQueue instead of traversing this view directly.
         '''
-        return deque((t, self._buckets[t]) for t in sorted(self._buckets))
+        return deque((t, compacted(self._buckets[t])) for t in sorted(self._buckets))
 
     def add_element(self, time: float, element: ElementType) -> None:
         '''Add one non-zero-time (subscriber,event) element at absolute `time`.'''
@@ -101,21 +119,82 @@ class TQBinTree(ITimeQueue):
                 self._buckets[time] = events
                 heappush(self._heap, time)
 
+    def remove_element(self, time: TimeType, element: ElementType, identical: bool = False) -> bool:
+        '''Remove one element queued at absolute `time` made of the same objects
+        as `element` - with `identical`, `element` itself; return False if there
+        is none.
+
+        Only the bucket at `time` is searched (O(len(bucket)) at C speed).
+        '''
+        bucket = self._buckets.get(time)
+        if bucket is None or not remove_from_bucket(bucket, element, identical):
+            return False
+        if not bucket:
+            self._drop_bucket(time)
+        return True
+
+    def cancel_element(self, time: TimeType, element: ElementType) -> None:
+        '''Remove `element`, the very object still queued at absolute `time`, in
+        O(1) amortized: only its bucket is touched, and in the middle of a long
+        bucket the element is cancelled lazily (see LazyBucket).
+        '''
+        bucket = self._buckets.get(time)
+        if bucket:
+            kept = cancel_in_bucket(bucket, element)
+            if kept is None:
+                self._drop_bucket(time)
+            elif kept is not bucket:
+                self._buckets[time] = kept
+
+    def _drop_bucket(self, time: TimeType) -> None:
+        # An emptied bucket must go, otherwise run() would advance the clock to
+        # its time. Its heap key could stay, as get_first_time() and
+        # pop_first_bucket() skip keys without a bucket, but not harmlessly: a
+        # stale key equal to the time of a bucket created later with another
+        # numeric type (3.0 vs 3) passes for that bucket's key and gives sim.time
+        # its type. So the key goes right away where that is cheap - on top of
+        # the heap, or anywhere in a small heap. In a large heap it stays until
+        # it surfaces or the heap is rebuilt (once stale keys outnumber the live
+        # ones, as far-future deadlines may never surface); that is the edge left.
+        buckets = self._buckets
+        del buckets[time]
+        heap = self._heap
+        if heap and len(heap) <= HEAP_SCAN_LIMIT and heap[0] != time:
+            try:
+                _heap_remove(heap, heap.index(time))
+            except ValueError:
+                pass
+        while heap and heap[0] not in buckets:
+            heappop(heap)
+        if len(heap) > 2 * len(buckets) + 64:
+            self._heap = list(buckets)
+            heapify(self._heap)
+
     def delete_sub(self, sub: ISubscriber) -> None:
-        '''Delete all queued events targeted to the provided subscriber.'''
-        new_buckets: Dict[TimeType, Deque[ElementType]] = {}
-        for t, events in self._buckets.items():
-            filtered = deque(e for e in events if e[0] is not sub)
-            if filtered:
-                new_buckets[t] = filtered
-        self._buckets = new_buckets
-        self._heap = sorted(new_buckets.keys())
+        '''Delete all queued events targeted to the provided subscriber.
+
+        sim.cleanup() calls it whenever a process or future terminates, when
+        normally nothing is queued for it any more. So a look over all elements
+        at C speed comes first - this keeps every termination O(n) in the number
+        of queued events (tens of ns per event, more when they are spread over
+        many buckets), the price of removing exactly what is queued for the
+        subscriber without bookkeeping on the hot path. Only when it finds some
+        are they located (at C speed too) and removed from their buckets,
+        instead of rebuilding every bucket and the heap.
+        '''
+        buckets = self._buckets
+        if not holds_subscriber(chain.from_iterable(buckets.values()), sub):
+            return
+        keys = list(buckets)
+        for i, positions in locate_subscriber(buckets.values, sub):
+            if not drop_subscriber(buckets[keys[i]], positions, sub):
+                self._drop_bucket(keys[i])
 
     def delete_val(self, val: ElementType) -> None:
         ''' Delete all the objects which have the provided value. '''
         new_buckets: Dict[TimeType, Deque[ElementType]] = {}
         for t, events in self._buckets.items():
-            filtered = deque(e for e in events if e != val)
+            filtered = deque(e for e in compacted(events) if e != val)
             if filtered:
                 new_buckets[t] = filtered
         self._buckets = new_buckets
@@ -123,7 +202,7 @@ class TQBinTree(ITimeQueue):
 
     def event_count(self) -> int:
         '''Get number of queued events (not number of time buckets).'''
-        return sum(len(events) for events in self._buckets.values())
+        return sum(len(compacted(events)) for events in self._buckets.values())
 
     def __bool__(self) -> bool:
         '''O(1) non-empty check used by the simulation hot path.'''

@@ -152,6 +152,14 @@ p.finished()   # True after StopIteration or abort
 p.value        # return value (set on each yield in generator style)
 ```
 
+### Events still queued at termination
+
+When a process returns normally, DSSim does not search the event queues for what is still queued for it, so that terminating stays O(1) however many events are pending. The entries DSSim queued on the process' behalf are gone already: each wait removes its own timeout, a `sim.timeout()` context its exception, and the start-up event goes on termination. Only a wait woken by a `None` event in the time step of its deadline, ahead of its own timeout, cannot tell that `None` from its timeout and leaves the timeout queued. Any other event still queued for the process (sent by other code, or scheduled by the process for itself with `sim.schedule_event()`) is delivered later and ignored; `value`, `exc` and `finished()` stay as they are. Until they are due, such events count in `sim.time_queue.event_count()` and keep the process object referenced, and an event of a live process due at an equal time joins their time slot: `sim.time` then has the type of the time they were queued with (for example `3.0` or `Fraction(3)` instead of `3`). When delivered they count in `sim.num_events`, the last of them can be the time `sim.run()` returns, and `sim.run(future=m)` stops on a marker `m` addressed to such a process. Call `sim.cleanup(process)` to remove them right away.
+
+This holds for `DSProcess`, `DSLiteProcess` and raw generators / coroutines. Events sent to them after they returned are ignored as well, and a raw coroutine does not raise `RuntimeError` for them. A `DSTrackableEvent` lists a `DSProcess` in its `publishers` whenever it is delivered to it, so also when it was left queued for a process which returned (a cleanup would have removed it).
+
+Every other termination still removes everything queued for the process: `fail()`, `abort()` (also when the process catches the exception and returns), `finish()` called while the process is suspended (e.g. by another process), the termination of a process out of which an exception propagated (for example to another process which caught it around `sim.send_object()`), and a future (`DSFuture`, circuits) finishing. Two exceptions go unnoticed: one out of a direct `process.send()` call, which bypasses `sim.send_object()`, and one which ended a raw generator. When a later event finishes such a process, or reaches such a generator, it counts as returned. These terminations first look at every queued event, at C speed, so each costs O(queue length): code which finishes many futures (asyncio-style `create_future()` / `set_result()`) or aborts many processes while many events are queued is still O(n²), at C speed.
+
 ---
 
 ## 5.6 Joining Another Process

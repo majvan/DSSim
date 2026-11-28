@@ -20,9 +20,10 @@ It intentionally avoids DSProcess/pubsub condition stack machinery.
 from __future__ import annotations
 
 import inspect
+import weakref
 from typing import Any, Optional, Union, Generator, Coroutine, TYPE_CHECKING
 
-from dssim.base import DSComponent, EventType, TimeType, ISubscriber, IFuture
+from dssim.base import DSComponent, EventType, TimeType, ISubscriber, IFuture, is_closed
 from dssim.pubsub.base import DSAbortException
 
 if TYPE_CHECKING:
@@ -61,16 +62,19 @@ class SimLiteWaitMixin:
             return event
         # Finite timeout: inline _gwait_for_event to avoid an extra generator frame.
         abs_time = self.time + timeout
-        waiting_process = self.pid
-        self.time_queue.add_element(abs_time, (waiting_process, None))
+        # Keep the queued tuple: an early wake-up removes exactly it from its bucket.
+        timeout_entry = (self.pid, None)
+        self.time_queue.add_element(abs_time, timeout_entry)
         event: EventType = True
         try:
             event = yield None
             if isinstance(event, Exception):
                 raise event
         finally:
-            if event is not None:
-                self.time_queue.delete_val((waiting_process, None))
+            # A None before the deadline is not our timeout (e.g. a None payload of a
+            # publisher): our entry is still queued and would time out a later wait.
+            if event is not None or abs_time > self.time:
+                self._cancel_timeout(abs_time, timeout_entry)
         return event
 
     async def wait(self: "DSSimulation", timeout: TimeType = float('inf')) -> EventType:
@@ -86,16 +90,18 @@ class SimLiteWaitMixin:
             return event
         # Finite timeout: inline _wait_for_event to avoid an extra coroutine frame.
         abs_time = self.time + timeout
-        waiting_process = self.pid
-        self.time_queue.add_element(abs_time, (waiting_process, None))
+        # Keep the queued tuple: an early wake-up removes exactly it from its bucket.
+        timeout_entry = (self.pid, None)
+        self.time_queue.add_element(abs_time, timeout_entry)
         event: EventType = True
         try:
             event = await _Awaitable(None)
             if isinstance(event, Exception):
                 raise event
         finally:
-            if event is not None:
-                self.time_queue.delete_val((waiting_process, None))
+            # A None before the deadline is not our timeout (see gwait()).
+            if event is not None or abs_time > self.time:
+                self._cancel_timeout(abs_time, timeout_entry)
         return event
 
     def gsleep(self: "DSSimulation", timeout: TimeType = float('inf')) -> "Generator[EventType, EventType, EventType]":
@@ -127,12 +133,44 @@ class SimLiteWaitMixin:
                 return None
 
 
+class _Returned:
+    '''Takes the place of the generator / coroutine of a DSLiteProcess which returned.
+
+    Such a process is not cleaned up (see DSLiteProcess.finish()), so the events
+    still queued for it are delivered. Sent into the ended generator, such an event
+    would raise StopIteration again and finish the process once more with None; a
+    coroutine would raise RuntimeError. This stand-in ignores it, and
+    DSLiteProcess.send() stays free of a "finished?" check on every live event.
+
+    The process is referenced weakly: a strong reference would make every process
+    which returned a reference cycle (process -> stand-in -> process), which only
+    the cyclic garbage collector frees.
+    '''
+    __slots__ = ('_process', '_started', '_schedulable')
+
+    def __init__(self, process: 'DSLiteProcess') -> None:
+        self._process = weakref.ref(process)
+        self._started = process._started
+        self._schedulable = process._schedulable  # the ended generator / coroutine
+
+    def send(self, event: EventType) -> EventType:
+        process = self._process()
+        if process is None:  # only when called on its own, with the process gone
+            return None
+        process._started = self._started  # undo what DSLiteProcess.send() has just set
+        return process.value  # what DSLiteProcess.send() stores back: the value stays
+
+
 class DSLiteProcess(DSComponent, ISubscriber, IFuture):
     '''A lightweight process object for LiteLayer2.
 
     The wrapped generator/coroutine is scheduled as an ISubscriber and receives
     events via ``send(event)``.
     '''
+    # Set by abort() and by DSSimulation.send_object() when an exception propagated out
+    # of send(): the process did not end by returning, so its termination which follows
+    # removes everything still queued for it (see finish()).
+    _cleanup_on_finish = False
 
     def __init__(self, schedulable: Union[Generator, Coroutine], *args: Any, **kwargs: Any) -> None:
         self._schedulable = schedulable
@@ -172,12 +210,33 @@ class DSLiteProcess(DSComponent, ISubscriber, IFuture):
         return self._finished
 
     def finish(self, value: EventType) -> EventType:
+        ''' Terminate the process with `value` (its return value when it returned).
+
+        A process which returned normally - its generator / coroutine has ended,
+        it was not aborted, no exception propagated out of it and it was not
+        finished before - is not cleaned up: the queues are not searched, so
+        terminating stays O(1) however many events are pending. Its wait timeouts
+        are gone already (a wait removes its own), but any other event still queued
+        for it is delivered later and ignored: the ended generator / coroutine is
+        replaced by a stand-in which keeps value and started() as they are (see
+        DSSimulation.cleanup()). Any other finish() - while the generator is still
+        suspended or running (e.g. called by another process, which leaves the
+        generator to be resumed by later events), after abort(), for a generator
+        which died of an exception (see DSSimulation.send_object()), or again -
+        removes everything queued for the process, as fail() always does.
+        '''
+        returned = not self._finished and not self._cleanup_on_finish and is_closed(self._schedulable)
         self._finished = True
         self.value = value
-        self.sim.cleanup(self)
+        if returned:
+            self._schedulable = _Returned(self)
+        else:
+            self.sim.cleanup(self)
         return value
 
     def fail(self, exc: Exception) -> Exception:
+        ''' Terminate the process with the exception `exc`; everything still queued
+        for it is removed. '''
         self._finished = True
         self.exc = exc
         self.sim.cleanup(self)
@@ -186,6 +245,7 @@ class DSLiteProcess(DSComponent, ISubscriber, IFuture):
     def abort(self, exc: Optional[Exception] = None) -> None:
         if exc is None:
             exc = DSAbortException(self)
+        self._cleanup_on_finish = True  # its termination removes what is still queued for it (see finish())
         if not self.started():
             self.fail(exc)
             return

@@ -16,13 +16,20 @@ Queue of events and logic around it.
 The queue class also maintains current absolute time.
 '''
 from typing import Deque, Optional, Tuple, Union
-from bisect import bisect_right
+from bisect import bisect_left, bisect_right
+from itertools import chain
+from operator import itemgetter
 from dssim.base import EventType, ISubscriber
-from dssim.timequeue.base import ITimeQueue
+from dssim.timequeue.base import (
+    ITimeQueue, cancel_in_bucket, compacted, drop_subscriber, holds_subscriber, locate_subscriber, remove_from_bucket,
+)
 from collections import deque
 
 TimeType = float
 ElementType = Tuple[ISubscriber, Union[EventType, ISubscriber]]
+
+_time_of = itemgetter(0)
+_events_of = itemgetter(1)
 
 
 class _VoidSubscriber:
@@ -103,27 +110,84 @@ class TQBisect(ITimeQueue):
             else:
                 self._queue.insert(i, (time, events))
 
+    def _find(self, time: TimeType) -> int:
+        '''Index of the bucket at `time`, -1 if there is none. Costs what add_element()
+        costs; the last bucket is checked first (long deadlines are typically the latest).'''
+        queue = self._queue
+        i = len(queue) - 1
+        if i < 0 or queue[i][0] == time:
+            return i
+        i = bisect_left(queue, time, key=_time_of)
+        if i == len(queue) or queue[i][0] != time:
+            return -1
+        return i
+
+    def remove_element(self, time: TimeType, element: ElementType, identical: bool = False) -> bool:
+        '''Remove one element queued at absolute `time` made of the same objects
+        as `element` - with `identical`, `element` itself; return False if there
+        is none.
+
+        Only the bucket at `time` is searched (O(len(bucket)) at C speed).
+        '''
+        i = self._find(time)
+        if i < 0:
+            return False
+        bucket = self._queue[i][1]
+        if not remove_from_bucket(bucket, element, identical):
+            return False
+        if not bucket:
+            # An empty bucket must go, otherwise run() would advance the clock to its time.
+            del self._queue[i]
+        return True
+
+    def cancel_element(self, time: TimeType, element: ElementType) -> None:
+        '''Remove `element`, the very object still queued at absolute `time`, in
+        O(1) amortized once its bucket is found; in the middle of a long bucket
+        the element is cancelled lazily (see LazyBucket).
+        '''
+        i = self._find(time)
+        if i < 0:
+            return
+        t, bucket = self._queue[i]
+        if bucket:
+            kept = cancel_in_bucket(bucket, element)
+            if kept is None:
+                # An empty bucket must go, otherwise run() would advance the clock to its time.
+                del self._queue[i]
+            elif kept is not bucket:
+                self._queue[i] = (t, kept)  # keeps the bucket's own time object
+
     def delete_sub(self, sub: ISubscriber) -> None:
-        '''Delete all queued events targeted to the provided subscriber.'''
-        new_queue: Deque[Tuple[TimeType, Deque[ElementType]]] = deque()
-        for t, events in self._queue:
-            filtered = deque(e for e in events if e[0] is not sub)
-            if filtered:
-                new_queue.append((t, filtered))
-        self._queue = new_queue
+        '''Delete all queued events targeted to the provided subscriber.
+
+        sim.cleanup() calls it whenever a process or future terminates, when
+        normally nothing is queued for it any more. So a look over all elements
+        at C speed comes first - this keeps every termination O(n) in the number
+        of queued events, the price of removing exactly what is queued for the
+        subscriber without bookkeeping on the hot path (see TQBinTree.delete_sub()).
+        Only when it finds some are they located (at C speed too) and removed
+        from their buckets, instead of rebuilding the whole queue.
+        '''
+        queue = self._queue
+        if not holds_subscriber(chain.from_iterable(map(_events_of, queue)), sub):
+            return
+        # From the last bucket backwards: deleting an emptied one keeps the indices before it.
+        for i, positions in reversed(locate_subscriber(lambda: map(_events_of, queue), sub)):
+            if not drop_subscriber(queue[i][1], positions, sub):
+                del queue[i]
 
     def delete_val(self, val: ElementType) -> None:
         ''' Delete all the objects which have the provided value. '''
         new_queue: Deque[Tuple[TimeType, Deque[ElementType]]] = deque()
         for t, events in self._queue:
-            filtered = deque(e for e in events if e != val)
+            filtered = deque(e for e in compacted(events) if e != val)
             if filtered:
                 new_queue.append((t, filtered))
         self._queue = new_queue
 
     def event_count(self) -> int:
         '''Get number of queued events (not number of time buckets).'''
-        return sum(len(events) for _, events in self._queue)
+        return sum(len(compacted(events)) for _, events in self._queue)
 
     def __bool__(self) -> bool:
         '''O(1) non-empty check used by the simulation hot path.'''
