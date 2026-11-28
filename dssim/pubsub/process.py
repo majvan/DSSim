@@ -388,54 +388,62 @@ class SimProcessMixin:
     def _gwait_for_event(self: Any, timeout: TimeType, val: EventRetType = None) -> Generator[EventType, EventType, EventType]:
         '''Core generator wait helper used by DSProcess gwait/check_and_gwait paths.'''
         # timeout is relative simulation time (or +inf); time_queue stores absolute times.
-        if timeout == float('inf'):
-            time = float('inf')
-        else:
+        if timeout != float('inf'):
             time = self.time + timeout
-        # Schedule the timeout to the time queue. The condition is only for higher performance.
-        if time != float('inf'):
-            # Keep the queued tuple: an early wake-up removes exactly it from its bucket.
-            timeout_entry = (self.pid, None)
-            self.time_queue.add_element(time, timeout_entry)
-        event: EventType = True
-        try:
-            # Pass value to the feeder and wait for next event.
-            event = yield val
-            # Convert exception signal to a real exception.
-            if isinstance(event, Exception):
-                raise event
-        finally:
-            # A None before the deadline is not our timeout (e.g. a PULSED filter forwarding
-            # a None payload): our entry is still queued and would time out a later wait.
-            if (event is not None or time > self.time) and time != float('inf'):
-                # If we terminated before timeout and the timeout event is on time queue- remove it.
-                self._cancel_timeout(time, timeout_entry)
+            if time != float('inf'):
+                # Schedule the timeout to the time queue. Keep the queued tuple: an early
+                # wake-up removes exactly it from its bucket.
+                timeout_entry = (self.pid, None)
+                self.time_queue.add_element(time, timeout_entry)
+                event: EventType = True
+                try:
+                    # Pass value to the feeder and wait for next event.
+                    event = yield val
+                    # Convert exception signal to a real exception.
+                    if isinstance(event, Exception):
+                        raise event
+                finally:
+                    # A None before the deadline is not our timeout (e.g. a PULSED filter forwarding
+                    # a None payload): our entry is still queued and would time out a later wait.
+                    if event is not None or time > self.time:
+                        # If we terminated before timeout and the timeout event is on time queue- remove it.
+                        self._cancel_timeout(time, timeout_entry)
+                return event
+        # No timeout: nothing is scheduled, so nothing has to be removed afterwards.
+        event = yield val
+        # Convert exception signal to a real exception.
+        if isinstance(event, Exception):
+            raise event
         return event
 
     async def _wait_for_event(self: Any, timeout: TimeType, val: EventRetType = None) -> EventType:
         '''Core async wait helper used by DSProcess wait/check_and_wait paths.'''
         # timeout is relative simulation time (or +inf); time_queue stores absolute times.
-        if timeout == float('inf'):
-            time = float('inf')
-        else:
+        if timeout != float('inf'):
             time = self.time + timeout
-        # Schedule the timeout to the time queue. The condition is only for higher performance.
-        if time != float('inf'):
-            # Keep the queued tuple: an early wake-up removes exactly it from its bucket.
-            timeout_entry = (self.pid, None)
-            self.time_queue.add_element(time, timeout_entry)
-        event: EventType = True
-        try:
-            # Pass value to the feeder and wait for next event.
-            event = await _ProcessAwaitable(val)
-            # Convert exception signal to a real exception.
-            if isinstance(event, Exception):
-                raise event
-        finally:
-            # A None before the deadline is not our timeout (see _gwait_for_event()).
-            if (event is not None or time > self.time) and time != float('inf'):
-                # If we terminated before timeout and the timeout event is on time queue- remove it.
-                self._cancel_timeout(time, timeout_entry)
+            if time != float('inf'):
+                # Schedule the timeout to the time queue. Keep the queued tuple: an early
+                # wake-up removes exactly it from its bucket.
+                timeout_entry = (self.pid, None)
+                self.time_queue.add_element(time, timeout_entry)
+                event: EventType = True
+                try:
+                    # Pass value to the feeder and wait for next event.
+                    event = await _ProcessAwaitable(val)
+                    # Convert exception signal to a real exception.
+                    if isinstance(event, Exception):
+                        raise event
+                finally:
+                    # A None before the deadline is not our timeout (see _gwait_for_event()).
+                    if event is not None or time > self.time:
+                        # If we terminated before timeout and the timeout event is on time queue- remove it.
+                        self._cancel_timeout(time, timeout_entry)
+                return event
+        # No timeout: nothing is scheduled, so nothing has to be removed afterwards.
+        event = await _ProcessAwaitable(val)
+        # Convert exception signal to a real exception.
+        if isinstance(event, Exception):
+            raise event
         return event
 
     def schedule(self: Any, time: TimeType, schedulable: 'SchedulableType') -> 'SchedulableType':
