@@ -18,7 +18,7 @@ The queue class also maintains current absolute time.
 from typing import Deque, Optional, Tuple, Union
 from bisect import bisect_left, bisect_right
 from itertools import chain, repeat
-from operator import is_, itemgetter
+from operator import indexOf, is_, itemgetter
 from dssim.base import EventType, ISubscriber
 from dssim.timequeue.base import (
     ITimeQueue, LazyBucket, _subscriber_of, cancel_in_bucket, compacted, drop_subscriber, locate_subscriber,
@@ -171,6 +171,36 @@ class TQBisect(ITimeQueue):
             del queue[i]
         elif kept is not bucket:
             queue[i] = (t, kept)  # keeps the bucket's own time object
+
+    def discard_element(self, time: TimeType, element: ElementType) -> bool:
+        '''Remove `element`, the very object, if it is still queued at absolute
+        `time`; return whether it was: remove_element(time, element, True) with
+        remove_from_bucket() inlined for the bucket of the current time - the
+        first one. For the timeout of a gwait(0) woken by a value it is the last
+        element of that bucket, mostly alone there.
+        '''
+        queue = self._queue
+        if not queue:
+            return False
+        t, bucket = queue[0]
+        if t != time:
+            # Only later buckets: none at `time`. An earlier one: times in the past.
+            return False if t > time else self.remove_element(time, element, True)
+        if bucket.__class__ is LazyBucket:
+            bucket.compact()  # must not match an element cancelled already
+        if not bucket:
+            return False
+        if bucket[-1] is element:
+            bucket.pop()
+            if not bucket:
+                del queue[0]  # an empty bucket must go, otherwise run() would advance the clock to its time
+            return True
+        try:
+            i = indexOf(map(is_, bucket, repeat(element)), True)
+        except ValueError:
+            return False
+        del bucket[i]  # not the last element: the bucket stays
+        return True
 
     def delete_sub(self, sub: ISubscriber) -> None:
         '''Delete all queued events targeted to the provided subscriber.

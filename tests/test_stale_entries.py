@@ -313,6 +313,111 @@ class TestRemoveElement(unittest.TestCase):
                 expected = [e for e in elements[2:] if e is not elements[5] and e is not elements[9]]
                 self.assertEqual(_drain(tq.pop_first_bucket()), expected)
 
+    def test10_discard_element(self):
+        ''' discard_element() removes the very object, as remove_element(identical=True); the
+        timeout of a gwait(0) woken by a value is usually the last element of the bucket of
+        the current time. '''
+        for tq_cls in QUEUES:
+            with self.subTest(tq=tq_cls.__name__):
+                tq = tq_cls()
+                p = _Sub('p')
+                a, b, timeout, later = ('a', None), ('b', None), (p, None), ('later', None)
+                for e in (a, b, timeout):
+                    tq.add_element(5, e)
+                tq.add_element(9, later)
+                self.assertFalse(tq.discard_element(5, (p, None)))  # an equal copy is not the element
+                self.assertTrue(tq.discard_element(5, timeout))  # the last element of the bucket
+                self.assertTrue(tq.discard_element(5, a))  # not the last one
+                self.assertEqual(list(_buckets(tq)[5]), [b])
+                self.assertFalse(tq.discard_element(5, a))  # removed already
+                self.assertFalse(tq.discard_element(1, b))  # no bucket at that time: before all
+                self.assertFalse(tq.discard_element(7, b))  # ... between two buckets
+                self.assertTrue(tq.discard_element(9, later))  # a later bucket (TQBisect: the fallback)
+                self.assertEqual(tq.get_first_time(), 5)
+                self.assertTrue(tq.discard_element(5, b))  # the emptied bucket goes
+                self.assertFalse(tq)
+                self.assertEqual(tq.event_count(), 0)
+                tq.add_element(5, a)  # the time can be reused afterwards
+                self.assertEqual(list(tq.pop_first_bucket()), [a])
+
+    def test10b_discard_element_empties_the_first_bucket(self):
+        ''' The bucket emptied by discard_element() goes, with its key, while later buckets
+        are queued: the time reused afterwards keeps its own numeric type (see TestHeapKeys). '''
+        for tq_cls in QUEUES:
+            with self.subTest(tq=tq_cls.__name__):
+                tq = tq_cls()
+                timeout, later, v = (_Sub('p'), None), ('later', None), ('v', None)
+                self.assertFalse(tq.discard_element(5, timeout))  # an empty queue
+                tq.add_element(5.0, timeout)  # e.g. the timeout of a gwait(0.0) at the time 5
+                tq.add_element(9, later)
+                self.assertTrue(tq.discard_element(5.0, timeout))
+                self.assertEqual(list(_buckets(tq)), [9])
+                tq.add_element(5, v)
+                self.assertEqual(repr(tq.get_first_time()), '5')
+                self.assertEqual(list(tq.pop_first_bucket()), [v])
+                self.assertEqual(list(tq.pop_first_bucket()), [later])
+                self.assertFalse(tq)
+
+    def test11_discard_element_skips_a_cancelled_element(self):
+        for tq_cls in QUEUES:
+            with self.subTest(tq=tq_cls.__name__):
+                tq = tq_cls()
+                elements = [(i, None) for i in range(4 * SCAN_LIMIT)]
+                for e in elements:
+                    tq.add_element(7, e)
+                tq.cancel_element(7, elements[5])  # in the middle of a long bucket: cancelled lazily
+                self.assertIsInstance(_buckets(tq)[7], LazyBucket)
+                self.assertFalse(tq.discard_element(7, elements[5]))
+                self.assertTrue(tq.discard_element(7, elements[-1]))
+                self.assertTrue(tq.discard_element(7, elements[3]))
+                expected = [e for i, e in enumerate(elements[:-1]) if i not in (3, 5)]
+                self.assertEqual(tq.event_count(), len(expected))
+                self.assertEqual(_drain(tq.pop_first_bucket()), expected)
+
+    def test11b_discard_element_skips_a_cancelled_last_element(self):
+        ''' The elements behind a lazily cancelled one went: it is the last one stored. '''
+        for tq_cls in QUEUES:
+            with self.subTest(tq=tq_cls.__name__):
+                tq = tq_cls()
+                elements = [(i, None) for i in range(4 * SCAN_LIMIT)]
+                for e in elements:
+                    tq.add_element(7, e)
+                tq.cancel_element(7, elements[-2])  # in the middle of a long bucket: cancelled lazily
+                tq.cancel_element(7, elements[-1])  # the last one: popped
+                bucket = _buckets(tq)[7]
+                self.assertIsInstance(bucket, LazyBucket)
+                self.assertIs(bucket[-1], elements[-2])  # stored, but cancelled
+                self.assertFalse(tq.discard_element(7, elements[-2]))
+                self.assertEqual(tq.event_count(), len(elements) - 2)
+                self.assertEqual(_drain(tq.pop_first_bucket()), elements[:-2])
+
+    def test12_discard_element_fallback_of_other_backends(self):
+        ''' A backend with only the abstract methods gets discard_element() with the results
+        of remove_element() (see test12b for a backend's own remove_element()). '''
+        tq = _ListQueue()
+        a, b = ('a', None), ('b', None)
+        tq.add_element(5, a)
+        tq.add_element(5, b)
+        self.assertTrue(tq.discard_element(5, b))
+        self.assertFalse(tq.discard_element(5, b))
+        self.assertEqual(tq.event_count(), 1)
+
+    def test12b_discard_element_fallback_keeps_the_very_object(self):
+        ''' The fallback goes through the backend's own remove_element(identical=True): an
+        equal (p, None) queued before the timeout keeps its place. '''
+        for tq_cls in QUEUES:
+            with self.subTest(tq=tq_cls.__name__):
+                tq = tq_cls()
+                p = _Sub('p')
+                user, timeout = (p, None), (p, None)
+                tq.add_element(5, user)
+                tq.add_element(5, timeout)
+                self.assertFalse(ITimeQueue.discard_element(tq, 5, (p, None)))
+                self.assertTrue(ITimeQueue.discard_element(tq, 5, timeout))
+                bucket = list(_buckets(tq)[5])
+                self.assertEqual(len(bucket), 1)
+                self.assertIs(bucket[0], user)
+
 
 # ---------------------------------------------------------------------------
 # Time queue: delete_sub() looks before it rebuilds
@@ -564,6 +669,15 @@ class TestAgainstModel(unittest.TestCase):
                 with self.subTest(tq=tq_cls.__name__, seed=seed):
                     self._run(tq_cls(), _ModelQueue(), random.Random(seed), subs, times)
 
+    def test2_random_operations_with_discard_element(self):
+        ''' test1's operations, with discard_element() in place of remove_element(identical=True). '''
+        subs = [_Sub(f's{i}') for i in range(4)]
+        times = [1, 1.0, 2, 2.5, 3, 3.0, 7, 7.0, 1e9]
+        for tq_cls in QUEUES:
+            for seed in range(30):
+                with self.subTest(tq=tq_cls.__name__, seed=seed):
+                    self._run(tq_cls(), _ModelQueue(), random.Random(seed), subs, times, discard=True)
+
     def _check_pop(self, tq, model):
         key, els = model.pop()
         first = tq.get_first_time()
@@ -572,7 +686,7 @@ class TestAgainstModel(unittest.TestCase):
         self.assertEqual([id(e) for e in got], [id(e) for e in els])
         return key, got
 
-    def _run(self, tq, model, rng, subs, times):
+    def _run(self, tq, model, rng, subs, times, discard=False):
         live = {}  # id -> (time, element): added, neither removed nor popped
         for _ in range(400):
             op = rng.random()
@@ -592,7 +706,10 @@ class TestAgainstModel(unittest.TestCase):
                 identical = rng.random() < 0.5
                 probe = e if identical else (e[0], e[1])
                 removed = model.remove(t, probe, identical)
-                self.assertEqual(tq.remove_element(t, probe, identical), removed is not None)
+                if discard and identical:
+                    self.assertEqual(tq.discard_element(t, probe), removed is not None)
+                else:
+                    self.assertEqual(tq.remove_element(t, probe, identical), removed is not None)
                 if removed is not None:
                     del live[id(removed)]
             elif op < 0.80:
@@ -748,6 +865,30 @@ class TestCancelledTimeouts(unittest.TestCase):
                 sim.schedule_event(5, 'x', _spawn(sim, r()))
                 sim.run()
                 self.assertEqual(log, [('p', 5, 'hello'), ('p', 5, None), ('r', 5, 'x'), ('p', 15, None)])
+
+    def test3c_wake_in_the_time_step_of_a_deadline_in_the_past(self):
+        ''' A negative timeout (accepted, see test_process_mixin.py): the deadline is in the
+        past, and a wake-up in the same time step still removes the timeout from there. '''
+        for lname, layer, tq in _combos():
+            with self.subTest(layer=lname, tq=tq.__name__):
+                sim = _sim(layer, tq)
+                log, procs = [], {}
+
+                def waker():
+                    yield from sim.gwait(5)
+                    sim.send_object(procs['p'], 'hello')
+
+                def p():
+                    yield from sim.gwait(5)  # woken at 5 ahead of the waker
+                    ev = yield from sim.gwait(-1)  # the deadline 4 is in the past
+                    log.append((sim.time, ev))
+                    ev = yield from sim.gwait(10)
+                    log.append((sim.time, ev))
+
+                procs['p'] = _spawn(sim, p())
+                _spawn(sim, waker())
+                sim.run()
+                self.assertEqual(log, [(5, 'hello'), (15, None)])  # not (4, None): no stale timeout
 
     def test4_none_before_the_deadline_ends_the_wait_like_its_timeout(self):
         ''' A wait woken by a None cannot tell it from its timeout and leaves the timeout

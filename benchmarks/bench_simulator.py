@@ -15,8 +15,8 @@
 '''
 Benchmark: DSSim simulator core throughput
 
-Nine scenarios
---------------
+Ten scenarios
+-------------
 1. timed-callbacks : N events at strictly increasing timestamps dispatched to
                      one generator; stresses schedule_event + time_queue pop/dispatch
 2. now-burst       : one generator emits N zero-time events via signal;
@@ -42,6 +42,11 @@ Nine scenarios
                      untimed wait, so the run ends with all P alive and waiting;
                      stresses process creation + start-up, and reports the memory
                      a live waiting process holds
+10. batch-drain    : a producer signals a burst of B messages per time step; the
+                     consumer takes the first with gwait() and drains the rest
+                     with gwait(0) until one times out; stresses zero-timeout
+                     waits woken in their own time step (each cancels a timeout
+                     due now)
 
 Each scenario is measured for three DSSim configurations:
   - raw        : DSSimulation(layer2=None), schedule_event(), plain yield
@@ -55,6 +60,7 @@ sim.process(gen).schedule(0) → DSLiteProcess, yield from sim.gwait(). All rows
 scenario 9 start on a collected heap and make one untimed warm-up run (bench_warm()):
 the cyclic GC frees a run's DSProcess / SimPy / salabim population during the next
 run, the first timed one included.
+Scenario 10 has no raw row (as scenario 8): sim.gwait(0) needs a layer2.
 
 SimPy and salabim 23 are included once per scenario for comparison.
 
@@ -92,6 +98,7 @@ FUTURE_REQUESTS = 50_000  # requests (logical ops) for scenario 7; each one crea
 WATCHDOG_COUNT = 10      # W (number of watchdog processes) for scenario 8
 WATCHDOG_TIMEOUT = 2     # T for scenario 8: watchdog i waits T + (i + 0.5) / W (kicked every 1, so an integer T >= 1)
 SPAWN_PROC_COUNT = 20_000  # P (number of processes left alive and waiting) for scenario 9
+DRAIN_BATCH = 10         # B (messages per time step) for scenario 10
 
 _simpy = None
 _salabim = None
@@ -625,6 +632,40 @@ def dssim_lite_process_spawn_wait(n):
     return clients
 
 
+def dssim_lite_batch_drain(n, b):
+    '''
+    A producer signals a burst of B messages per time step; the consumer
+    blocks in gwait() until the first one, then drains the rest of the step
+    with gwait(0) until one times out (the batch is complete).  Each gwait(0)
+    but the last of a step is woken by a message of its own time step, which
+    cancels its timeout due now.  LiteLayer2 variant.
+    '''
+    sim = DSSimulation(layer2=LiteLayer2)
+    received = 0
+    batches = 0
+
+    def consumer():
+        nonlocal received, batches
+        while True:
+            yield from sim.gwait()                        # the first message of a time step
+            received += 1
+            while (yield from sim.gwait(0)) is not None:  # the rest of that step's burst
+                received += 1
+            batches += 1                                  # gwait(0) timed out: the batch is complete
+
+    def producer():
+        for first in range(0, n, b):
+            for i in range(first, min(first + b, n)):
+                sim.signal(i, consumer_ref)               # message i (never None: None is a timeout)
+            yield from sim.gwait(1)                       # next time step
+
+    consumer_ref = sim.schedule(0, consumer())  # prime consumer first so it waits for the first burst
+    sim.schedule(0, producer())
+    sim.run()
+    assert received == n, f'lite batch-drain: expected {n}, got {received}'
+    assert batches == (n + b - 1) // b, f'lite batch-drain: expected {(n + b - 1) // b} batches, got {batches}'
+
+
 # ===========================================================================
 # DSSim — PubSubLayer2
 # ===========================================================================
@@ -871,6 +912,40 @@ def dssim_pubsub_spawn_wait(n):
     sim.run()
     assert started == n, f'pubsub spawn-wait: expected {n}, got {started}'
     return clients
+
+
+def dssim_pubsub_batch_drain(n, b):
+    '''
+    A producer process signals a burst of B messages per time step; the
+    consumer process blocks in gwait(cond=AlwaysTrue) until the first one,
+    then drains the rest of the step with gwait(0, cond=AlwaysTrue) until one
+    times out.  Each gwait(0) but the last of a step is woken by a message of
+    its own time step, which cancels its timeout due now.  PubSubLayer2 variant.
+    '''
+    sim = DSSimulation(layer2=PubSubLayer2)
+    received = 0
+    batches = 0
+
+    def consumer():
+        nonlocal received, batches
+        while True:
+            yield from sim.gwait(cond=AlwaysTrue)                          # the first message of a time step
+            received += 1
+            while (yield from sim.gwait(0, cond=AlwaysTrue)) is not None:  # the rest of that step's burst
+                received += 1
+            batches += 1                                                   # gwait(0) timed out: the batch is complete
+
+    def producer(consumer_process):
+        for first in range(0, n, b):
+            for i in range(first, min(first + b, n)):
+                sim.signal(i, consumer_process)       # message i (never None: None is a timeout)
+            yield from sim.gwait(1, cond=AlwaysTrue)  # next time step
+
+    consumer_process = sim.schedule(0, consumer())    # prime consumer first, get DSProcess
+    sim.schedule(0, producer(consumer_process))
+    sim.run()
+    assert received == n, f'pubsub batch-drain: expected {n}, got {received}'
+    assert batches == (n + b - 1) // b, f'pubsub batch-drain: expected {(n + b - 1) // b} batches, got {batches}'
 
 
 # ===========================================================================
@@ -1129,6 +1204,46 @@ def simpy_spawn_wait(n):
     env.run()
     assert started == n, f'simpy spawn-wait: expected {n}, got {started}'
     return wakeups
+
+
+def simpy_batch_drain(n, b):
+    '''
+    A producer process puts a burst of B items per time step into an
+    unbounded Store; the consumer waits for the first with store.get(), then
+    drains the rest of the step with store.get() | env.timeout(0) until the
+    timeout wins, and cancels that get.  SimPy never cancels a timeout: each
+    Timeout(0) is processed later in the same time step.
+    '''
+    env = _simpy.Environment()
+    store = _simpy.Store(env)
+    received = 0
+    batches = 0
+
+    def consumer():
+        nonlocal received, batches
+        while True:
+            yield store.get()                # the first message of a time step
+            received += 1
+            while True:
+                get = store.get()
+                yield get | env.timeout(0)   # the rest of that step's burst
+                if not get.triggered:        # timed out: the batch is complete
+                    get.cancel()
+                    break
+                received += 1
+            batches += 1
+
+    def producer():
+        for first in range(0, n, b):
+            for i in range(first, min(first + b, n)):
+                store.put(i)                 # unbounded store: the put succeeds at once
+            yield env.timeout(1)             # next time step
+
+    env.process(consumer())
+    env.process(producer())
+    env.run()
+    assert received == n, f'simpy batch-drain: expected {n}, got {received}'
+    assert batches == (n + b - 1) // b, f'simpy batch-drain: expected {(n + b - 1) // b} batches, got {batches}'
 
 
 # ===========================================================================
@@ -1429,6 +1544,52 @@ def salabim_spawn_wait(n):
     return clients
 
 
+def salabim_batch_drain(n, b):
+    '''
+    A producer component enters a burst of B items per time step into a
+    Store; the consumer waits for the first with from_store(), then drains
+    the rest of the step with from_store(fail_delay=0) until it fails.  The
+    items are B data components reused every step (a salabim store holds
+    components).  item.enter(store) honours a waiting from_store() at once,
+    so the producer, like signal() and SimPy's put(), does not yield per
+    message.  A from_store() which finds an item schedules no fail event.
+    No statistics are kept, as DSSim and SimPy keep none.  salabim 26 itself
+    still grows by about 75 B per message until the store is freed: each
+    from_store() which finds an item leaves an entry behind in the store.
+    '''
+    env = _salabim.Environment(trace=False)
+    store = _salabim.Store('mailbox', monitor=False, env=env)
+    store.from_store_requesters().monitor(False)  # nor for the store's queue of waiting consumers
+    items = [_salabim.Component(env=env) for _ in range(b)]
+    received = [0]
+    batches = [0]
+
+    class Consumer(_salabim.Component):
+        def process(self):
+            while True:
+                yield self.from_store(store)                    # the first message of a time step
+                received[0] += 1
+                while True:
+                    yield self.from_store(store, fail_delay=0)  # the rest of that step's burst
+                    if self.failed():                           # timed out: the batch is complete
+                        break
+                    received[0] += 1
+                batches[0] += 1
+
+    class Producer(_salabim.Component):
+        def process(self):
+            for first in range(0, n, b):
+                for item in items[:min(b, n - first)]:
+                    item.enter(store)                           # honours a waiting from_store() at once
+                yield self.hold(1)                              # next time step
+
+    Consumer(env=env)
+    Producer(env=env)
+    env.run()
+    assert received[0] == n, f'salabim batch-drain: expected {n}, got {received[0]}'
+    assert batches[0] == (n + b - 1) // b, f'salabim batch-drain: expected {(n + b - 1) // b} batches, got {batches[0]}'
+
+
 # ===========================================================================
 # main
 # ===========================================================================
@@ -1439,7 +1600,7 @@ def _parse_args():
     parser.add_argument(
         '--scenario',
         choices=['all', 'timed-callbacks', 'now-burst', 'now-chain', 'generator-wakeup', 'cross-signal', 'bucketed-burst',
-                 'future-reply', 'early-wakeup', 'spawn-wait'],
+                 'future-reply', 'early-wakeup', 'spawn-wait', 'batch-drain'],
         default='all',
         help='Run only a selected scenario (default: all).',
     )
@@ -1495,7 +1656,7 @@ if __name__ == '__main__':
 
     print(f'Python {sys.version.split()[0]}')
     print(f'Parameters: N={N_EVENTS:,}  repeats={REPEATS}  K={BUCKET_PROC_COUNT}  L={BUCKET_COUNT}  requests={FUTURE_REQUESTS:,}'
-          f'  W={WATCHDOG_COUNT}  T={WATCHDOG_TIMEOUT}  P={SPAWN_PROC_COUNT:,}\n')
+          f'  W={WATCHDOG_COUNT}  T={WATCHDOG_TIMEOUT}  P={SPAWN_PROC_COUNT:,}  B={DRAIN_BATCH}\n')
     run_all = args.scenario == 'all'
 
     # ---- scenario 1 --------------------------------------------------------
@@ -1642,5 +1803,18 @@ if __name__ == '__main__':
             report_memory('salabim          ', SPAWN_PROC_COUNT, bench_memory(salabim_spawn_wait, SPAWN_PROC_COUNT))
             _salabim.Environment(trace=False)  # salabim's default environment kept that population alive: release it
             gc.collect()
+
+    # ---- scenario 10 -------------------------------------------------------
+    if run_all or args.scenario == 'batch-drain':
+        print(f'\n=== Scenario 10: batch-drain  (bursts of B={DRAIN_BATCH} drained with gwait(0), N={N_EVENTS:,}) ===')
+        # No raw row: DSSimulation(layer2=None) has no timed wait, so there is no timeout to cancel.
+        if args.with_dssim_lite and ACTIVE_TQ_VARIANTS:
+            report_dssim_tq('DSSim LiteLayer2 ', N_EVENTS, dssim_lite_batch_drain, N_EVENTS, DRAIN_BATCH)
+        if args.with_dssim_pubsub and ACTIVE_TQ_VARIANTS:
+            report_dssim_tq('DSSim PubSub     ', N_EVENTS, dssim_pubsub_batch_drain, N_EVENTS, DRAIN_BATCH)
+        if run_simpy:
+            report('SimPy            ', N_EVENTS, *bench(simpy_batch_drain,         N_EVENTS, DRAIN_BATCH))
+        if run_salabim:
+            report('salabim          ', N_EVENTS, *bench(salabim_batch_drain,       N_EVENTS, DRAIN_BATCH))
 
     print()

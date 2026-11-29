@@ -18,7 +18,7 @@ The queue class also maintains current absolute time.
 from typing import Deque, Dict, List, Optional, Tuple, Union
 from heapq import heapify, heappop, heappush
 from itertools import chain, repeat
-from operator import is_
+from operator import indexOf, is_
 from dssim.base import EventType, ISubscriber
 from dssim.timequeue.base import (
     ITimeQueue, LazyBucket, _subscriber_of, cancel_in_bucket, compacted, drop_subscriber, locate_subscriber,
@@ -174,6 +174,32 @@ class TQBinTree(ITimeQueue):
         if len(heap) > 2 * len(buckets) + 64:
             self._heap = list(buckets)
             heapify(self._heap)
+
+    def discard_element(self, time: TimeType, element: ElementType) -> bool:
+        '''Remove `element`, the very object, if it is still queued at absolute
+        `time`; return whether it was: remove_element(time, element, True) with
+        remove_from_bucket() inlined. For the timeout of a gwait(0) woken by a
+        value it is the last element of the bucket of the current time, mostly
+        alone there.
+        '''
+        bucket = self._buckets.get(time)
+        if not bucket:
+            return False
+        if bucket.__class__ is LazyBucket:
+            bucket.compact()  # must not match an element cancelled already
+            if not bucket:
+                return False
+        if bucket[-1] is element:
+            bucket.pop()
+            if not bucket:
+                self._drop_bucket(time)
+            return True
+        try:
+            i = indexOf(map(is_, bucket, repeat(element)), True)
+        except ValueError:
+            return False
+        del bucket[i]  # not the last element: the bucket stays
+        return True
 
     def _drop_bucket(self, time: TimeType) -> None:
         # An emptied bucket must go, otherwise run() would advance the clock to

@@ -356,7 +356,7 @@ class DSSimulation(DSComponentSingleton):  # basic schedule() for plain ISubscri
         Only the bucket at `time` is touched: rebuilding the whole queue (O(n) per
         cancelled timeout) made many waiting processes O(n^2).
         '''
-        if not self.time_queue.remove_element(time, entry, True) and time == self.time:
+        if not self.time_queue.discard_element(time, entry) and time == self.time:
             # Woken in the time step of the deadline, after the bucket was popped for
             # dispatch: the entry is in now_queue and must not reach the next wait
             # as a spurious timeout.

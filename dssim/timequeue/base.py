@@ -290,6 +290,18 @@ class ITimeQueue(ABC):
         '''
         self.remove_element(time, element, True)
 
+    def discard_element(self, time: TimeType, element: ElementType) -> bool:
+        '''Remove `element`, the very object, if it is still queued at absolute
+        `time`; return whether it was - what remove_element(time, element, True)
+        does.
+
+        The timeout of a wait woken in the time step of its deadline (e.g. a
+        gwait(0) woken by a value) goes this way: it is in the bucket of the
+        current time, or that bucket was popped for dispatch already. Backends
+        should make it cheap for that bucket.
+        '''
+        return self.remove_element(time, element, True)
+
     @abstractmethod
     def event_count(self) -> int:
         pass
