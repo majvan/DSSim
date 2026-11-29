@@ -21,12 +21,15 @@ from itertools import chain, repeat
 from operator import is_
 from dssim.base import EventType, ISubscriber
 from dssim.timequeue.base import (
-    ITimeQueue, _subscriber_of, cancel_in_bucket, compacted, drop_subscriber, locate_subscriber, remove_from_bucket,
+    ITimeQueue, LazyBucket, _subscriber_of, cancel_in_bucket, compacted, drop_subscriber, locate_subscriber,
+    remove_from_bucket,
 )
 from collections import deque
 
 TimeType = float
 ElementType = Tuple[ISubscriber, Union[EventType, ISubscriber]]
+
+_deque_popleft = deque.popleft
 
 # The key of a dropped bucket is searched for and removed from heaps up to
 # this size (O(n) at C speed); larger heaps keep it as a stale key.
@@ -129,12 +132,48 @@ class TQBinTree(ITimeQueue):
         bucket the element is cancelled lazily (see LazyBucket).
         '''
         bucket = self._buckets.get(time)
-        if bucket:
+        if not bucket:
+            return
+        if bucket[0] is not element:
             kept = cancel_in_bucket(bucket, element)
             if kept is None:
                 self._drop_bucket(time)
             elif kept is not bucket:
                 self._buckets[time] = kept
+            return
+        # The earliest wait for this deadline - with distinct deadlines the only one.
+        _deque_popleft(bucket)  # not LazyBucket.popleft: no compaction needed
+        if bucket:
+            if bucket.__class__ is LazyBucket and 2 * len(bucket.cancelled) >= len(bucket):
+                bucket.compact()
+                if not bucket:
+                    self._drop_bucket(time)
+            return
+        # self._drop_bucket(time), inline
+        buckets = self._buckets
+        del buckets[time]
+        if not buckets:
+            self._heap.clear()
+            return
+        heap = self._heap
+        if len(heap) <= HEAP_SCAN_LIMIT:
+            if heap[0] == time:
+                heappop(heap)
+            else:
+                try:
+                    heap.remove(time)
+                except ValueError:
+                    pass
+                else:
+                    heapify(heap)
+            while heap[0] not in buckets:
+                heappop(heap)
+            return
+        while heap[0] not in buckets:
+            heappop(heap)
+        if len(heap) > 2 * len(buckets) + 64:
+            self._heap = list(buckets)
+            heapify(self._heap)
 
     def _drop_bucket(self, time: TimeType) -> None:
         # An emptied bucket must go, otherwise run() would advance the clock to
@@ -148,21 +187,29 @@ class TQBinTree(ITimeQueue):
         # ones, as far-future deadlines may never surface); that is the edge left.
         buckets = self._buckets
         del buckets[time]
+        if not buckets:
+            # Nothing is queued any more: every key left in the heap is stale.
+            self._heap.clear()
+            return
+        # The heap holds the keys of the buckets left, so the loops below stop
+        # at one of them before it is empty.
         heap = self._heap
         if len(heap) <= HEAP_SCAN_LIMIT:
             # Removed and re-heapified at C speed: cheaper than a Python sift for
             # the few keys of a small heap, which never needs the rebuild below.
-            if heap and heap[0] != time:
+            if heap[0] == time:
+                heappop(heap)
+            else:
                 try:
                     heap.remove(time)
                 except ValueError:
                     pass
                 else:
                     heapify(heap)
-            while heap and heap[0] not in buckets:
+            while heap[0] not in buckets:
                 heappop(heap)
             return
-        while heap and heap[0] not in buckets:
+        while heap[0] not in buckets:
             heappop(heap)
         if len(heap) > 2 * len(buckets) + 64:
             self._heap = list(buckets)

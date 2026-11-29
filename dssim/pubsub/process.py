@@ -408,7 +408,10 @@ class SimProcessMixin:
                     # every timeout which fires.
                     if event is not None:
                         # If we terminated before timeout and the timeout event is on time queue- remove it.
-                        self._cancel_timeout(time, timeout_entry)
+                        if time > self.time:  # before the deadline: O(1) amortized
+                            self.time_queue.cancel_element(time, timeout_entry)
+                        else:
+                            self._cancel_timeout(time, timeout_entry)
                 return event
         # No timeout: nothing is scheduled, so nothing has to be removed afterwards.
         event = yield val
@@ -438,7 +441,10 @@ class SimProcessMixin:
                     # A None event leaves the timeout queued (see _gwait_for_event()).
                     if event is not None:
                         # If we terminated before timeout and the timeout event is on time queue- remove it.
-                        self._cancel_timeout(time, timeout_entry)
+                        if time > self.time:  # before the deadline: O(1) amortized
+                            self.time_queue.cancel_element(time, timeout_entry)
+                        else:
+                            self._cancel_timeout(time, timeout_entry)
                 return event
         # No timeout: nothing is scheduled, so nothing has to be removed afterwards.
         event = await _ProcessAwaitable(val)

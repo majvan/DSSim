@@ -348,16 +348,15 @@ class DSSimulation(DSComponentSingleton):  # basic schedule() for plain ISubscri
             self.cleanup(subscriber)
 
     def _cancel_timeout(self, time: TimeType, entry: Tuple[ISubscriber, EventType]) -> None:
-        ''' Remove the timeout `entry` - the very tuple queued for absolute `time` -
-        of a wait which ended before the timeout fired.
+        ''' Remove the timeout `entry` - the very tuple queued for absolute `time`, which
+        is not in the future - of a wait which ended before the timeout fired. A deadline
+        in the future the wait helpers cancel themselves: time_queue.cancel_element(),
+        O(1) amortized.
 
-        Only the bucket at `time` is touched, which makes this O(1) amortized:
-        rebuilding the whole queue (O(n) per cancelled timeout) made many waiting
-        processes O(n^2).
+        Only the bucket at `time` is touched: rebuilding the whole queue (O(n) per
+        cancelled timeout) made many waiting processes O(n^2).
         '''
-        if time > self.time:
-            self.time_queue.cancel_element(time, entry)
-        elif not self.time_queue.remove_element(time, entry, True) and time == self.time:
+        if not self.time_queue.remove_element(time, entry, True) and time == self.time:
             # Woken in the time step of the deadline, after the bucket was popped for
             # dispatch: the entry is in now_queue and must not reach the next wait
             # as a spurious timeout.

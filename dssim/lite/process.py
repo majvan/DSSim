@@ -75,7 +75,10 @@ class SimLiteWaitMixin:
             # telling a None before the deadline apart would cost a time comparison on
             # every timeout which fires.
             if event is not None:
-                self._cancel_timeout(abs_time, timeout_entry)
+                if abs_time > self.time:  # before the deadline: O(1) amortized
+                    self.time_queue.cancel_element(abs_time, timeout_entry)
+                else:
+                    self._cancel_timeout(abs_time, timeout_entry)
         return event
 
     async def wait(self: "DSSimulation", timeout: TimeType = float('inf')) -> EventType:
@@ -102,7 +105,10 @@ class SimLiteWaitMixin:
         finally:
             # A None event leaves the timeout queued (see gwait()).
             if event is not None:
-                self._cancel_timeout(abs_time, timeout_entry)
+                if abs_time > self.time:  # before the deadline: O(1) amortized
+                    self.time_queue.cancel_element(abs_time, timeout_entry)
+                else:
+                    self._cancel_timeout(abs_time, timeout_entry)
         return event
 
     def gsleep(self: "DSSimulation", timeout: TimeType = float('inf')) -> "Generator[EventType, EventType, EventType]":

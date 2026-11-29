@@ -21,7 +21,8 @@ from itertools import chain, repeat
 from operator import is_, itemgetter
 from dssim.base import EventType, ISubscriber
 from dssim.timequeue.base import (
-    ITimeQueue, _subscriber_of, cancel_in_bucket, compacted, drop_subscriber, locate_subscriber, remove_from_bucket,
+    ITimeQueue, LazyBucket, _subscriber_of, cancel_in_bucket, compacted, drop_subscriber, locate_subscriber,
+    remove_from_bucket,
 )
 from collections import deque
 
@@ -30,6 +31,7 @@ ElementType = Tuple[ISubscriber, Union[EventType, ISubscriber]]
 
 _time_of = itemgetter(0)
 _events_of = itemgetter(1)
+_deque_popleft = deque.popleft
 
 
 class _VoidSubscriber:
@@ -145,17 +147,30 @@ class TQBisect(ITimeQueue):
         O(1) amortized once its bucket is found; in the middle of a long bucket
         the element is cancelled lazily (see LazyBucket).
         '''
-        i = self._find(time)
-        if i < 0:
-            return
-        t, bucket = self._queue[i]
-        if bucket:
-            kept = cancel_in_bucket(bucket, element)
-            if kept is None:
+        queue = self._queue
+        if queue and queue[-1][0] == time:  # as _find(): long deadlines are typically the latest
+            i = -1
+        else:
+            i = bisect_left(queue, time, key=_time_of)
+            if i == len(queue) or queue[i][0] != time:
+                return
+        t, bucket = queue[i]
+        if bucket[0] is element:
+            # The earliest wait for this deadline - with distinct deadlines the only one.
+            _deque_popleft(bucket)  # not LazyBucket.popleft: no compaction needed
+            if not bucket:
                 # An empty bucket must go, otherwise run() would advance the clock to its time.
-                del self._queue[i]
-            elif kept is not bucket:
-                self._queue[i] = (t, kept)  # keeps the bucket's own time object
+                del queue[i]
+            elif bucket.__class__ is LazyBucket and 2 * len(bucket.cancelled) >= len(bucket):
+                bucket.compact()
+                if not bucket:
+                    del queue[i]
+            return
+        kept = cancel_in_bucket(bucket, element)
+        if kept is None:
+            del queue[i]
+        elif kept is not bucket:
+            queue[i] = (t, kept)  # keeps the bucket's own time object
 
     def delete_sub(self, sub: ISubscriber) -> None:
         '''Delete all queued events targeted to the provided subscriber.

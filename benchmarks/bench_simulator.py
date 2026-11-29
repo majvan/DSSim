@@ -15,7 +15,7 @@
 '''
 Benchmark: DSSim simulator core throughput
 
-Seven scenarios
+Eight scenarios
 ---------------
 1. timed-callbacks : N events at strictly increasing timestamps dispatched to
                      one generator; stresses schedule_event + time_queue pop/dispatch
@@ -34,6 +34,10 @@ Seven scenarios
                      server process and waits on the future, which the server
                      finish()es; stresses future creation, the wait on a future
                      and its termination (sim.cleanup() with both queues empty)
+8. early-wakeup    : W watchdogs wait with a timeout (gwait), each deadline in a
+                     time bucket of its own; a kicker wakes all W every time unit,
+                     before their deadlines; stresses cancelling the timeout of a
+                     wait woken early
 
 Each scenario is measured for three DSSim configurations:
   - raw        : DSSimulation(layer2=None), schedule_event(), plain yield
@@ -41,6 +45,7 @@ Each scenario is measured for three DSSim configurations:
   - PubSubLayer2: DSSimulation(layer2=PubSubLayer2), sim.schedule() → DSProcess,
                   yield from sim.gwait(cond=AlwaysTrue)
 Scenario 7 has the PubSubLayer2 row only: futures (sim.future()) need PubSubLayer2.
+Scenario 8 has no raw row: a timed wait (sim.gwait(timeout)) needs a layer2.
 
 SimPy and salabim 23 are included once per scenario for comparison.
 
@@ -69,6 +74,8 @@ REPEATS  = 20       # independent timed runs; we report mean + min
 BUCKET_PROC_COUNT = 10   # K (number of target processes) for scenario 6
 BUCKET_COUNT = 100       # L (number of time buckets) for scenario 6
 FUTURE_REQUESTS = 50_000  # requests (logical ops) for scenario 7; each one creates a future
+WATCHDOG_COUNT = 10      # W (number of watchdog processes) for scenario 8
+WATCHDOG_TIMEOUT = 2     # T for scenario 8: watchdog i waits T + (i + 0.5) / W (kicked every 1, so an integer T >= 1)
 
 _simpy = None
 _salabim = None
@@ -451,6 +458,41 @@ def dssim_lite_bucketed_burst(n, k, l):
     assert sum(hits) == n, f'lite bucketed-burst: expected {n}, got {sum(hits)}'
 
 
+def dssim_lite_early_wakeup(n, w, t):
+    '''
+    W watchdog generators each wait for a kick with yield from sim.gwait(timeout);
+    watchdog i has timeout T + (i + 0.5) / W, so the deadlines differ from each
+    other and from the kicker's whole-number ticks: every timeout has a time-queue
+    bucket of its own.  A kicker generator kicks them round-robin via signal, all
+    W once per time unit, before any deadline: every wait is woken early and
+    cancels its timeout.  Stresses the cancel of the timeout of an early-woken wait.
+    '''
+    sim = DSSimulation(layer2=LiteLayer2)
+    process_count = max(1, w)
+    kicked = 0
+    watchdogs = []
+
+    def watchdog(timeout):
+        nonlocal kicked
+        while True:
+            event = yield from sim.gwait(timeout)
+            if event is None:  # no kick in time (after the last kick): the watchdog fires
+                return
+            kicked += 1
+
+    def kicker():
+        for i in range(n):
+            sim.signal(i, watchdogs[i % process_count])
+            if (i + 1) % process_count == 0:
+                yield from sim.gwait(1)  # next round of kicks one time unit later
+
+    for idx in range(process_count):
+        watchdogs.append(sim.schedule(0, watchdog(t + (idx + 0.5) / process_count)))
+    sim.schedule(0, kicker())
+    sim.run()
+    assert kicked == n, f'lite early-wakeup: expected {n}, got {kicked}'
+
+
 # ===========================================================================
 # DSSim — PubSubLayer2
 # ===========================================================================
@@ -641,6 +683,41 @@ def dssim_pubsub_future_reply(n):
     sim.schedule(0, client(server_process))         # client targets DSProcess
     sim.run()
     assert replied == n, f'pubsub future-reply: expected {n}, got {replied}'
+
+
+def dssim_pubsub_early_wakeup(n, w, t):
+    '''
+    W watchdog processes each wait for a kick with
+    yield from sim.gwait(timeout, cond=AlwaysTrue); watchdog i has timeout
+    T + (i + 0.5) / W, so every deadline has a time-queue bucket of its own.
+    A kicker process kicks them round-robin via signal, all W once per time unit,
+    before any deadline: every wait is woken early and cancels its timeout.
+    PubSubLayer2 variant.
+    '''
+    sim = DSSimulation(layer2=PubSubLayer2)
+    process_count = max(1, w)
+    kicked = 0
+    watchdogs = []
+
+    def watchdog(timeout):
+        nonlocal kicked
+        while True:
+            event = yield from sim.gwait(timeout, cond=AlwaysTrue)
+            if event is None:  # no kick in time (after the last kick): the watchdog fires
+                return
+            kicked += 1
+
+    def kicker():
+        for i in range(n):
+            sim.signal(i, watchdogs[i % process_count])
+            if (i + 1) % process_count == 0:
+                yield from sim.gwait(1, cond=AlwaysTrue)  # next round one time unit later
+
+    for idx in range(process_count):
+        watchdogs.append(sim.schedule(0, watchdog(t + (idx + 0.5) / process_count)))
+    sim.schedule(0, kicker())
+    sim.run()
+    assert kicked == n, f'pubsub early-wakeup: expected {n}, got {kicked}'
 
 
 # ===========================================================================
@@ -841,6 +918,42 @@ def simpy_future_reply(n):
     env.process(client())
     env.run()
     assert replied == n, f'simpy future-reply: expected {n}, got {replied}'
+
+
+def simpy_early_wakeup(n, w, t):
+    '''
+    W watchdog processes each wait for a kick or their timeout,
+    yield kick | env.timeout(timeout) (AnyOf), timeouts as in the DSSim rows;
+    a kicker process succeeds their kick events round-robin, all W once per time
+    unit, before any deadline.  SimPy cannot cancel a timeout: each early wake
+    leaves its timeout in the event heap until it expires, so the heap holds about
+    W * (T + 1) of them (bounded).
+    '''
+    env = _simpy.Environment()
+    process_count = max(1, w)
+    kicked = 0
+    kicks = [None] * process_count
+
+    def watchdog(idx, timeout):
+        nonlocal kicked
+        while True:
+            kick = kicks[idx] = env.event()
+            yield kick | env.timeout(timeout)
+            if not kick.triggered:  # no kick in time (after the last kick): the watchdog fires
+                return
+            kicked += 1
+
+    def kicker():
+        for i in range(n):
+            kicks[i % process_count].succeed(i)
+            if (i + 1) % process_count == 0:
+                yield env.timeout(1)
+
+    for idx in range(process_count):
+        env.process(watchdog(idx, t + (idx + 0.5) / process_count))
+    env.process(kicker())
+    env.run()
+    assert kicked == n, f'simpy early-wakeup: expected {n}, got {kicked}'
 
 
 # ===========================================================================
@@ -1075,6 +1188,49 @@ def salabim_future_reply(n):
     assert replied[0] == n, f'salabim future-reply: expected {n}, got {replied[0]}'
 
 
+def salabim_early_wakeup(n, w, t):
+    '''
+    W watchdog components each hold(timeout) waiting for a kick, timeouts as in
+    the DSSim rows; a kicker component activates them round-robin, all W once per
+    time unit, before any deadline: activate() ends the hold early and removes its
+    scheduled wake-up (salabim's cancel of a timed wait), which it looks up by a
+    linear scan of the event list (about W + 1 entries here).  activate() carries
+    no value, so the kick is passed in an attribute.
+    '''
+    env = _salabim.Environment(trace=False)
+    process_count = max(1, w)
+    kicked = [0]
+    watchdogs = []
+
+    class Watchdog(_salabim.Component):
+        def setup(self, timeout):
+            self.timeout = timeout
+            self.kick = None
+
+        def process(self):
+            while True:
+                yield self.hold(self.timeout)
+                if self.kick is None:  # held to the end (after the last kick): the watchdog fires
+                    return
+                self.kick = None
+                kicked[0] += 1
+
+    class Kicker(_salabim.Component):
+        def process(self):
+            for i in range(n):
+                watchdog = watchdogs[i % process_count]
+                watchdog.kick = i
+                watchdog.activate()
+                if (i + 1) % process_count == 0:
+                    yield self.hold(1)
+
+    for idx in range(process_count):
+        watchdogs.append(Watchdog(env=env, timeout=t + (idx + 0.5) / process_count))
+    Kicker(env=env)
+    env.run()
+    assert kicked[0] == n, f'salabim early-wakeup: expected {n}, got {kicked[0]}'
+
+
 # ===========================================================================
 # main
 # ===========================================================================
@@ -1085,7 +1241,7 @@ def _parse_args():
     parser.add_argument(
         '--scenario',
         choices=['all', 'timed-callbacks', 'now-burst', 'now-chain', 'generator-wakeup', 'cross-signal', 'bucketed-burst',
-                 'future-reply'],
+                 'future-reply', 'early-wakeup'],
         default='all',
         help='Run only a selected scenario (default: all).',
     )
@@ -1140,7 +1296,8 @@ if __name__ == '__main__':
             print(f'salabim requested but unavailable: {exc}')
 
     print(f'Python {sys.version.split()[0]}')
-    print(f'Parameters: N={N_EVENTS:,}  repeats={REPEATS}  K={BUCKET_PROC_COUNT}  L={BUCKET_COUNT}  requests={FUTURE_REQUESTS:,}\n')
+    print(f'Parameters: N={N_EVENTS:,}  repeats={REPEATS}  K={BUCKET_PROC_COUNT}  L={BUCKET_COUNT}  requests={FUTURE_REQUESTS:,}'
+          f'  W={WATCHDOG_COUNT}  T={WATCHDOG_TIMEOUT}\n')
     run_all = args.scenario == 'all'
 
     # ---- scenario 1 --------------------------------------------------------
@@ -1237,5 +1394,21 @@ if __name__ == '__main__':
             report('SimPy            ', FUTURE_REQUESTS, *bench(simpy_future_reply,         FUTURE_REQUESTS))
         if run_salabim:
             report('salabim          ', FUTURE_REQUESTS, *bench(salabim_future_reply,       FUTURE_REQUESTS))
+
+    # ---- scenario 8 --------------------------------------------------------
+    if run_all or args.scenario == 'early-wakeup':
+        assert WATCHDOG_TIMEOUT >= 1 and WATCHDOG_TIMEOUT == int(WATCHDOG_TIMEOUT), \
+            'scenario 8 needs an integer WATCHDOG_TIMEOUT >= 1 (every wait woken before its deadline)'
+        print(f'\n=== Scenario 8: early-wakeup  (W={WATCHDOG_COUNT} watchdogs kicked before their timeout, '
+              f'T={WATCHDOG_TIMEOUT}, N={N_EVENTS:,}) ===')
+        # No raw row: DSSimulation(layer2=None) has no timed wait (gwait() comes with a layer2).
+        if args.with_dssim_lite and ACTIVE_TQ_VARIANTS:
+            report_dssim_tq('DSSim LiteLayer2 ', N_EVENTS, dssim_lite_early_wakeup, N_EVENTS, WATCHDOG_COUNT, WATCHDOG_TIMEOUT)
+        if args.with_dssim_pubsub and ACTIVE_TQ_VARIANTS:
+            report_dssim_tq('DSSim PubSub     ', N_EVENTS, dssim_pubsub_early_wakeup, N_EVENTS, WATCHDOG_COUNT, WATCHDOG_TIMEOUT)
+        if run_simpy:
+            report('SimPy            ', N_EVENTS, *bench(simpy_early_wakeup,          N_EVENTS, WATCHDOG_COUNT, WATCHDOG_TIMEOUT))
+        if run_salabim:
+            report('salabim          ', N_EVENTS, *bench(salabim_early_wakeup,        N_EVENTS, WATCHDOG_COUNT, WATCHDOG_TIMEOUT))
 
     print()

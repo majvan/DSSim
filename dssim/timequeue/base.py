@@ -216,12 +216,14 @@ def remove_from_bucket(bucket: Deque[ElementType], element: ElementType, identic
 def cancel_in_bucket(bucket: Deque[ElementType], element: ElementType) -> Optional[Deque[ElementType]]:
     '''Remove `element` - the very object queued, still in `bucket` - in O(1) amortized.
 
+    The caller has found that `element` is not bucket[0]: the backends pop the
+    first element themselves (see TQBinTree.cancel_element()), as that is the
+    usual case and, with distinct deadlines, often the only element of its bucket.
+
     Returns the bucket to keep: None when nothing live is left in it, or a new
     LazyBucket which replaces a long plain one.
     '''
-    if bucket[0] is element:
-        _deque_popleft(bucket)  # not LazyBucket.popleft: no compaction needed
-    elif bucket[-1] is element:
+    if bucket[-1] is element:
         bucket.pop()
     elif isinstance(bucket, LazyBucket):  # also a _CompactedBucket
         bucket.cancel(element)
