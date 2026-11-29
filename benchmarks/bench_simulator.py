@@ -15,8 +15,8 @@
 '''
 Benchmark: DSSim simulator core throughput
 
-Eight scenarios
----------------
+Nine scenarios
+--------------
 1. timed-callbacks : N events at strictly increasing timestamps dispatched to
                      one generator; stresses schedule_event + time_queue pop/dispatch
 2. now-burst       : one generator emits N zero-time events via signal;
@@ -38,6 +38,10 @@ Eight scenarios
                      time bucket of its own; a kicker wakes all W every time unit,
                      before their deadlines; stresses cancelling the timeout of a
                      wait woken early
+9. spawn-wait      : P processes are spawned at t=0; each starts and blocks in an
+                     untimed wait, so the run ends with all P alive and waiting;
+                     stresses process creation + start-up, and reports the memory
+                     a live waiting process holds
 
 Each scenario is measured for three DSSim configurations:
   - raw        : DSSimulation(layer2=None), schedule_event(), plain yield
@@ -46,14 +50,23 @@ Each scenario is measured for three DSSim configurations:
                   yield from sim.gwait(cond=AlwaysTrue)
 Scenario 7 has the PubSubLayer2 row only: futures (sim.future()) need PubSubLayer2.
 Scenario 8 has no raw row: a timed wait (sim.gwait(timeout)) needs a layer2.
+Scenario 9 has a fourth DSSim row, LiteProcess: DSSimulation(layer2=LiteLayer2),
+sim.process(gen).schedule(0) → DSLiteProcess, yield from sim.gwait(). All rows of
+scenario 9 start on a collected heap and make one untimed warm-up run (bench_warm()):
+the cyclic GC frees a run's DSProcess / SimPy / salabim population during the next
+run, the first timed one included.
 
 SimPy and salabim 23 are included once per scenario for comparison.
 
 Metrics per scenario
 --------------------
-- events/s  : N / mean wall-clock seconds (scenario 7: requests / s)
+- events/s  : N / mean wall-clock seconds (scenario 7: requests / s,
+              scenario 9: processes spawned and started / s)
 - mean ms   : average wall-clock time over REPEATS runs
 - min ms    : fastest run (best-case, least OS noise)
+- B/proc    : (spawn-wait only) bytes a live waiting process holds: tracemalloc
+              after gc.collect() over one extra untimed run per row (after a
+              100-process warm-up run), handles list excluded
 '''
 
 import sys
@@ -61,6 +74,8 @@ import os
 import time
 import statistics
 import argparse
+import gc
+import tracemalloc
 from contextlib import contextmanager
 
 
@@ -76,6 +91,7 @@ BUCKET_COUNT = 100       # L (number of time buckets) for scenario 6
 FUTURE_REQUESTS = 50_000  # requests (logical ops) for scenario 7; each one creates a future
 WATCHDOG_COUNT = 10      # W (number of watchdog processes) for scenario 8
 WATCHDOG_TIMEOUT = 2     # T for scenario 8: watchdog i waits T + (i + 0.5) / W (kicked every 1, so an integer T >= 1)
+SPAWN_PROC_COUNT = 20_000  # P (number of processes left alive and waiting) for scenario 9
 
 _simpy = None
 _salabim = None
@@ -98,6 +114,46 @@ def report(label, n, min_t, mean_t, stdev_t, total_t):
     print(f'  {label:<26s}  {n/mean_t:>10,.0f} ev/s'
           f'  mean = {mean_t*1e3:7.2f} ± {stdev_t*1e3:3.2f} ms   min = {min_t*1e3:7.2f} ms'
           f'  total = {total_t:6.2f} s')
+
+
+def bench_warm(fn, *args):
+    '''
+    bench() for a run that leaves a population of processes behind: once dropped it is cyclic
+    garbage (DSProcess, SimPy, salabim), which the cyclic GC collects during a later run.  Starts
+    on a collected heap and makes one untimed warm-up run, so that every timed run collects
+    exactly one population of its own row (the previous run's; the warm-up's for the first
+    one) and none of the row before.
+    '''
+    gc.collect()
+    fn(*args)
+    return bench(fn, *args)
+
+
+def bench_memory(fn, n):
+    '''
+    Bytes still allocated per process after one run of fn(n), which returns the handles of the
+    n processes it left alive and waiting: tracemalloc after gc.collect(), the handles list
+    itself excluded.  A small untimed warm-up run first keeps one-off allocations (caches,
+    specialisation) out of the count.
+    '''
+    fn(min(n, 100))
+    gc.collect()
+    tracemalloc.start()
+    try:
+        base = tracemalloc.get_traced_memory()[0]
+        handles = fn(n)
+        gc.collect()
+        traced = tracemalloc.get_traced_memory()[0] - base - sys.getsizeof(handles)
+    finally:
+        tracemalloc.stop()
+    del handles
+    gc.collect()  # collect the population here, not inside whatever runs next
+    return traced / n
+
+
+def report_memory(label, n, per_proc):
+    print(f'  {label:<26s}  {per_proc:>10,.0f} B/proc'
+          f'  ({per_proc * n / 1e6:6.1f} MB for {n:,} waiting processes)')
 
 
 # ===========================================================================
@@ -131,6 +187,19 @@ def report_dssim_tq(label, n, fn, *args):
     for tq_name, tq_cls in ACTIVE_TQ_VARIANTS:
         with _with_timequeue(tq_cls):
             report(f'{label} [{tq_name}]', n, *bench(fn, *args))
+
+
+def report_dssim_tq_warm(label, n, fn, *args):
+    '''report_dssim_tq() with bench_warm(), for a row whose run leaves a population of processes.'''
+    for tq_name, tq_cls in ACTIVE_TQ_VARIANTS:
+        with _with_timequeue(tq_cls):
+            report(f'{label} [{tq_name}]', n, *bench_warm(fn, *args))
+
+
+def report_dssim_tq_memory(label, n, fn):
+    for tq_name, tq_cls in ACTIVE_TQ_VARIANTS:
+        with _with_timequeue(tq_cls):
+            report_memory(f'{label} [{tq_name}]', n, bench_memory(fn, n))
 
 
 def dssim_raw_timed_callbacks(n):
@@ -292,6 +361,29 @@ def dssim_raw_bucketed_burst(n, k, l):
 
     sim.run()
     assert sum(hits) == n, f'raw bucketed-burst: expected {n}, got {sum(hits)}'
+
+
+def dssim_raw_spawn_wait(n):
+    '''
+    P = n generators are spawned at t=0 (each primed by schedule_event); each starts
+    and blocks at a plain yield, so the run ends with all P alive and waiting.
+    Stresses spawn + start-up.  Returns the generators, which a model keeps to
+    wake them later; bench_memory() measures them.
+    '''
+    sim = DSSimulation(layer2=None)
+    started = 0
+
+    def client():
+        nonlocal started
+        started += 1
+        yield  # wait for a wakeup; this run sends none
+
+    clients = [client() for _ in range(n)]
+    for c in clients:
+        sim.schedule_event(0, None, c)  # start: runs the client to its first yield
+    sim.run()
+    assert started == n, f'raw spawn-wait: expected {n}, got {started}'
+    return clients
 
 
 # ===========================================================================
@@ -491,6 +583,46 @@ def dssim_lite_early_wakeup(n, w, t):
     sim.schedule(0, kicker())
     sim.run()
     assert kicked == n, f'lite early-wakeup: expected {n}, got {kicked}'
+
+
+def dssim_lite_spawn_wait(n):
+    '''
+    P = n generators are spawned at t=0 with sim.schedule(); each starts and blocks
+    in yield from sim.gwait(), so the run ends with all P alive and waiting.
+    Stresses spawn + start-up.  Returns the generators for bench_memory().
+    '''
+    sim = DSSimulation(layer2=LiteLayer2)
+    started = 0
+
+    def client():
+        nonlocal started
+        started += 1
+        yield from sim.gwait()  # wait for a wakeup; this run sends none
+
+    clients = [sim.schedule(0, client()) for _ in range(n)]
+    sim.run()
+    assert started == n, f'lite spawn-wait: expected {n}, got {started}'
+    return clients
+
+
+def dssim_lite_process_spawn_wait(n):
+    '''
+    As dssim_lite_spawn_wait, with each generator wrapped in DSLiteProcess
+    (sim.process(gen).schedule(0)), LiteLayer2's process object.
+    Returns the processes for bench_memory().
+    '''
+    sim = DSSimulation(layer2=LiteLayer2)
+    started = 0
+
+    def client():
+        nonlocal started
+        started += 1
+        yield from sim.gwait()  # wait for a wakeup; this run sends none
+
+    clients = [sim.process(client()).schedule(0) for _ in range(n)]
+    sim.run()
+    assert started == n, f'lite-process spawn-wait: expected {n}, got {started}'
+    return clients
 
 
 # ===========================================================================
@@ -718,6 +850,27 @@ def dssim_pubsub_early_wakeup(n, w, t):
     sim.schedule(0, kicker())
     sim.run()
     assert kicked == n, f'pubsub early-wakeup: expected {n}, got {kicked}'
+
+
+def dssim_pubsub_spawn_wait(n):
+    '''
+    P = n DSProcesses are spawned at t=0 with sim.schedule(); each starts and blocks
+    in gwait(cond=AlwaysTrue), so the run ends with all P alive and waiting.
+    Stresses DSProcess creation + start-up (through its one-shot starter).
+    Returns the processes for bench_memory().
+    '''
+    sim = DSSimulation(layer2=PubSubLayer2)
+    started = 0
+
+    def client():
+        nonlocal started
+        started += 1
+        yield from sim.gwait(cond=AlwaysTrue)  # wait for a wakeup (sim.signal(x, process)); this run sends none
+
+    clients = [sim.schedule(0, client()) for _ in range(n)]
+    sim.run()
+    assert started == n, f'pubsub spawn-wait: expected {n}, got {started}'
+    return clients
 
 
 # ===========================================================================
@@ -954,6 +1107,28 @@ def simpy_early_wakeup(n, w, t):
     env.process(kicker())
     env.run()
     assert kicked == n, f'simpy early-wakeup: expected {n}, got {kicked}'
+
+
+def simpy_spawn_wait(n):
+    '''
+    P = n SimPy processes start at t=0; each blocks on its own wakeup event, which
+    the model keeps to wake it later (as DSSim keeps the process), so the run
+    ends with all P alive and waiting.  Returns the events for bench_memory().
+    '''
+    env = _simpy.Environment()
+    started = 0
+
+    def client(wakeup):
+        nonlocal started
+        started += 1
+        yield wakeup  # this run never triggers it
+
+    wakeups = [env.event() for _ in range(n)]
+    for wakeup in wakeups:
+        env.process(client(wakeup))
+    env.run()
+    assert started == n, f'simpy spawn-wait: expected {n}, got {started}'
+    return wakeups
 
 
 # ===========================================================================
@@ -1231,6 +1406,29 @@ def salabim_early_wakeup(n, w, t):
     assert kicked[0] == n, f'salabim early-wakeup: expected {n}, got {kicked[0]}'
 
 
+def salabim_spawn_wait(n):
+    '''
+    P = n components are created at t=0; each starts and passivates, so the run
+    ends with all P alive and passive (activate() would wake one).  Returns the
+    components for bench_memory().  salabim's default environment keeps them
+    alive until the next Environment is created.  salabim 26 spends about 0.25 ms
+    creating each Component (mostly inspect.signature() calls): at P = 20,000 this
+    row takes about two minutes.
+    '''
+    env = _salabim.Environment(trace=False)
+    started = [0]
+
+    class Client(_salabim.Component):
+        def process(self):
+            started[0] += 1
+            yield self.passivate()  # until activate(); this run calls none
+
+    clients = [Client(env=env) for _ in range(n)]
+    env.run()
+    assert started[0] == n, f'salabim spawn-wait: expected {n}, got {started[0]}'
+    return clients
+
+
 # ===========================================================================
 # main
 # ===========================================================================
@@ -1241,7 +1439,7 @@ def _parse_args():
     parser.add_argument(
         '--scenario',
         choices=['all', 'timed-callbacks', 'now-burst', 'now-chain', 'generator-wakeup', 'cross-signal', 'bucketed-burst',
-                 'future-reply', 'early-wakeup'],
+                 'future-reply', 'early-wakeup', 'spawn-wait'],
         default='all',
         help='Run only a selected scenario (default: all).',
     )
@@ -1297,7 +1495,7 @@ if __name__ == '__main__':
 
     print(f'Python {sys.version.split()[0]}')
     print(f'Parameters: N={N_EVENTS:,}  repeats={REPEATS}  K={BUCKET_PROC_COUNT}  L={BUCKET_COUNT}  requests={FUTURE_REQUESTS:,}'
-          f'  W={WATCHDOG_COUNT}  T={WATCHDOG_TIMEOUT}\n')
+          f'  W={WATCHDOG_COUNT}  T={WATCHDOG_TIMEOUT}  P={SPAWN_PROC_COUNT:,}\n')
     run_all = args.scenario == 'all'
 
     # ---- scenario 1 --------------------------------------------------------
@@ -1410,5 +1608,39 @@ if __name__ == '__main__':
             report('SimPy            ', N_EVENTS, *bench(simpy_early_wakeup,          N_EVENTS, WATCHDOG_COUNT, WATCHDOG_TIMEOUT))
         if run_salabim:
             report('salabim          ', N_EVENTS, *bench(salabim_early_wakeup,        N_EVENTS, WATCHDOG_COUNT, WATCHDOG_TIMEOUT))
+
+    # ---- scenario 9 --------------------------------------------------------
+    if run_all or args.scenario == 'spawn-wait':
+        print(f'\n=== Scenario 9: spawn-wait  (P={SPAWN_PROC_COUNT:,} processes spawned, started and left waiting) ===')
+        # A dropped PubSub, SimPy or salabim population is cyclic garbage, collected during a later run:
+        # bench_warm() starts each row on a collected heap and makes one untimed warm-up run, so every
+        # timed run collects exactly one population of its own row.
+        if ACTIVE_TQ_VARIANTS:
+            report_dssim_tq_warm('DSSim raw        ', SPAWN_PROC_COUNT, dssim_raw_spawn_wait, SPAWN_PROC_COUNT)
+        if args.with_dssim_lite and ACTIVE_TQ_VARIANTS:
+            report_dssim_tq_warm('DSSim LiteLayer2 ', SPAWN_PROC_COUNT, dssim_lite_spawn_wait, SPAWN_PROC_COUNT)
+            report_dssim_tq_warm('DSSim LiteProcess', SPAWN_PROC_COUNT, dssim_lite_process_spawn_wait, SPAWN_PROC_COUNT)
+        if args.with_dssim_pubsub and ACTIVE_TQ_VARIANTS:
+            report_dssim_tq_warm('DSSim PubSub     ', SPAWN_PROC_COUNT, dssim_pubsub_spawn_wait, SPAWN_PROC_COUNT)
+        if run_simpy:
+            report('SimPy            ', SPAWN_PROC_COUNT, *bench_warm(simpy_spawn_wait,         SPAWN_PROC_COUNT))
+        if run_salabim:
+            report('salabim          ', SPAWN_PROC_COUNT, *bench_warm(salabim_spawn_wait,       SPAWN_PROC_COUNT))
+        if ACTIVE_TQ_VARIANTS or run_simpy or run_salabim:
+            print('  memory per waiting process (tracemalloc after gc.collect(), one untimed run per row'
+                  ' after a 100-process warm-up):')
+        if ACTIVE_TQ_VARIANTS:
+            report_dssim_tq_memory('DSSim raw        ', SPAWN_PROC_COUNT, dssim_raw_spawn_wait)
+        if args.with_dssim_lite and ACTIVE_TQ_VARIANTS:
+            report_dssim_tq_memory('DSSim LiteLayer2 ', SPAWN_PROC_COUNT, dssim_lite_spawn_wait)
+            report_dssim_tq_memory('DSSim LiteProcess', SPAWN_PROC_COUNT, dssim_lite_process_spawn_wait)
+        if args.with_dssim_pubsub and ACTIVE_TQ_VARIANTS:
+            report_dssim_tq_memory('DSSim PubSub     ', SPAWN_PROC_COUNT, dssim_pubsub_spawn_wait)
+        if run_simpy:
+            report_memory('SimPy            ', SPAWN_PROC_COUNT, bench_memory(simpy_spawn_wait,   SPAWN_PROC_COUNT))
+        if run_salabim:
+            report_memory('salabim          ', SPAWN_PROC_COUNT, bench_memory(salabim_spawn_wait, SPAWN_PROC_COUNT))
+            _salabim.Environment(trace=False)  # salabim's default environment kept that population alive: release it
+            gc.collect()
 
     print()

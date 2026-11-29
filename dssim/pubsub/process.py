@@ -61,6 +61,8 @@ class DSProcess(DSFuture, SignalMixin):
        - binds process send-path to _send_scheduled_start
        - schedules one event for _Starter
     2) _Starter.send():
+       - on the delivery of its event, drops process._starter (nothing is
+         left to remove when the process terminates)
        - triggers sim.send_object(process, _StartProcess)
     3) _send_scheduled_start():
        - transitions process state to started
@@ -74,14 +76,14 @@ class DSProcess(DSFuture, SignalMixin):
         Scheduled in place of the process itself so DSProcess.send() can be
         branch-free: no "first call?" check on every event delivered to the process.
         '''
+        # Where the start-up event is queued (set by DSProcess.schedule(); a class
+        # default, so creating a starter costs no store): a process terminating
+        # before its start-up removes exactly that entry instead of scanning the
+        # time queue.
+        queued_at: Optional[TimeType] = None
+
         def __init__(self, process: 'DSProcess') -> None:
             self._process = process
-            # Where the start-up event is queued (set by DSProcess.schedule()) and
-            # whether it was delivered: a process terminating before its start-up
-            # removes exactly that entry instead of scanning the time queue, and
-            # after start-up there is nothing to remove.
-            self.queued_at: Optional[TimeType] = None
-            self.fired = False
             super().__init__(sim=process.sim, cond=AlwaysTrue)
 
         def send(self, event: EventType) -> EventRetType:
@@ -90,9 +92,12 @@ class DSProcess(DSFuture, SignalMixin):
             The event payload is ignored intentionally. Bootstrap always
             primes the generator with None to satisfy Python generator rules.
             '''
-            if event is _StartProcess:
-                self.fired = True  # our queued entry; a manual kick (send(None)) leaves it queued
             p = self._process
+            if event is _StartProcess:
+                # Our queued entry was delivered: the process no longer refers to its
+                # starter, so its termination has nothing to remove. A manual kick
+                # (send(None)) leaves the entry queued and the reference in place.
+                p._starter = None
             if p._started:
                 return None  # already initialized — no-op (idempotent guard)
             # Important: do NOT call p.generator.send(None) directly here.
@@ -337,11 +342,11 @@ class DSProcess(DSFuture, SignalMixin):
     def _cleanup_starter(self) -> None:
         starter = self._starter
         if starter is not None:
+            # Its start-up event was not delivered (abort before start-up, manual kick):
+            # the entry may still be in its bucket. Like the former delete_sub(starter),
+            # an entry already popped into now_queue is left there (its delivery is a no-op).
             self._starter = None
-            if not starter.fired and starter.queued_at is not None:
-                # Terminated before start-up (abort, manual kick): the entry may still
-                # be in its bucket. Like the former delete_sub(starter), an entry
-                # already popped into now_queue is left there (its delivery is a no-op).
+            if starter.queued_at is not None:
                 self.sim.time_queue.remove_element(starter.queued_at, (starter, _StartProcess))
 
     def finish(self, value: EventType) -> EventType:
