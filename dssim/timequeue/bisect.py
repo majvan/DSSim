@@ -17,11 +17,11 @@ The queue class also maintains current absolute time.
 '''
 from typing import Deque, Optional, Tuple, Union
 from bisect import bisect_left, bisect_right
-from itertools import chain
-from operator import itemgetter
+from itertools import chain, repeat
+from operator import is_, itemgetter
 from dssim.base import EventType, ISubscriber
 from dssim.timequeue.base import (
-    ITimeQueue, cancel_in_bucket, compacted, drop_subscriber, holds_subscriber, locate_subscriber, remove_from_bucket,
+    ITimeQueue, _subscriber_of, cancel_in_bucket, compacted, drop_subscriber, locate_subscriber, remove_from_bucket,
 )
 from collections import deque
 
@@ -166,10 +166,11 @@ class TQBisect(ITimeQueue):
         of queued events, the price of removing exactly what is queued for the
         subscriber without bookkeeping on the hot path (see TQBinTree.delete_sub()).
         Only when it finds some are they located (at C speed too) and removed
-        from their buckets, instead of rebuilding the whole queue.
+        from their buckets, instead of rebuilding the whole queue. An empty queue
+        is not looked at at all (see _subscriber_of in timequeue/base.py for the look).
         '''
         queue = self._queue
-        if not holds_subscriber(chain.from_iterable(map(_events_of, queue)), sub):
+        if not queue or not any(map(is_, map(_subscriber_of, chain.from_iterable(map(_events_of, queue))), repeat(sub))):
             return
         # From the last bucket backwards: deleting an emptied one keeps the indices before it.
         for i, positions in reversed(locate_subscriber(lambda: map(_events_of, queue), sub)):

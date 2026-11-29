@@ -39,6 +39,14 @@ _DELETE_LIMIT = 4
 # when a LazyBucket is compacted; for more the bucket is rebuilt.
 _FEW_CANCELLED = 2
 
+# The subscriber of a queued (subscriber, event) element. Whether any of the
+# `elements` is addressed to `sub` is asked, where needed, by
+#     any(map(is_, map(_subscriber_of, elements), repeat(sub)))
+# written out at each use: a helper's Python call costs more instructions.
+# It compares by identity, like the filters which remove such elements (so no
+# __eq__ is called), and runs at C speed: the queues are searched further and
+# edited only when it answers True. A lazily cancelled element counts (see
+# drop_subscriber()).
 _subscriber_of = itemgetter(0)
 _deque_popleft = deque.popleft
 
@@ -107,17 +115,6 @@ def compacted(bucket: Deque[ElementType]) -> Deque[ElementType]:
     if bucket.__class__ is LazyBucket:
         bucket.compact()
     return bucket
-
-
-def holds_subscriber(elements: Iterable[ElementType], sub: ISubscriber) -> bool:
-    '''Whether any of the (subscriber, event) `elements` is addressed to `sub`.
-
-    Compares by identity, like the filters which remove such elements (so no
-    __eq__ is called), and runs at C speed: the queues are searched further
-    and edited only when this answers True. A lazily cancelled element counts
-    (see drop_subscriber()).
-    '''
-    return any(map(is_, map(_subscriber_of, elements), repeat(sub)))
 
 
 def locate_subscriber(buckets: Callable[[], Iterable[Deque[ElementType]]],

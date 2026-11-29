@@ -18,10 +18,12 @@ import sys
 import inspect
 import weakref
 from functools import wraps
+from itertools import repeat
+from operator import is_
 from types import CoroutineType, GeneratorType
 from typing import List, Any, Union, Tuple, Callable, Generator, Coroutine, Optional, Iterator, Set, TYPE_CHECKING
 from dssim.timequeue import TQBinTree, NowQueue, ITimeQueue
-from dssim.timequeue.base import compacted, holds_subscriber, remove_identical, remove_same
+from dssim.timequeue.base import _subscriber_of, compacted, remove_identical, remove_same
 from dssim.base import NumericType, TimeType, EventType, EventRetType, DSComponentSingleton, ISubscriber, IFuture
 from dssim.pubsub import SimPubsubMixin
 from dssim.pubsub.future import SimFutureMixin
@@ -316,8 +318,9 @@ class DSSimulation(DSComponentSingleton):  # basic schedule() for plain ISubscri
         # C-speed look found something to remove. That look still visits every
         # queued event: such a termination costs O(n) in the number of queued
         # events (tens of ns each), as events queued for the subscriber by other
-        # code are not tracked - which would cost on every scheduled event.
-        if holds_subscriber(self.now_queue, subscriber):
+        # code are not tracked - which would cost on every scheduled event. An empty
+        # queue is not looked at at all (see _subscriber_of in timequeue/base.py).
+        if self.now_queue and any(map(is_, map(_subscriber_of, self.now_queue), repeat(subscriber))):
             self.now_queue = NowQueue(item for item in compacted(self.now_queue) if item[0] is not subscriber)
         self.time_queue.delete_sub(subscriber)
 

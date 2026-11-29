@@ -17,10 +17,11 @@ The queue class also maintains current absolute time.
 '''
 from typing import Deque, Dict, List, Optional, Tuple, Union
 from heapq import heapify, heappop, heappush
-from itertools import chain
+from itertools import chain, repeat
+from operator import is_
 from dssim.base import EventType, ISubscriber
 from dssim.timequeue.base import (
-    ITimeQueue, cancel_in_bucket, compacted, drop_subscriber, holds_subscriber, locate_subscriber, remove_from_bucket,
+    ITimeQueue, _subscriber_of, cancel_in_bucket, compacted, drop_subscriber, locate_subscriber, remove_from_bucket,
 )
 from collections import deque
 
@@ -177,10 +178,11 @@ class TQBinTree(ITimeQueue):
         many buckets), the price of removing exactly what is queued for the
         subscriber without bookkeeping on the hot path. Only when it finds some
         are they located (at C speed too) and removed from their buckets,
-        instead of rebuilding every bucket and the heap.
+        instead of rebuilding every bucket and the heap. An empty queue is not
+        looked at at all (see _subscriber_of in timequeue/base.py for the look).
         '''
         buckets = self._buckets
-        if not holds_subscriber(chain.from_iterable(buckets.values()), sub):
+        if not buckets or not any(map(is_, map(_subscriber_of, chain.from_iterable(buckets.values())), repeat(sub))):
             return
         keys = list(buckets)
         for i, positions in locate_subscriber(buckets.values, sub):

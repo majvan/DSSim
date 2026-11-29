@@ -15,8 +15,8 @@
 '''
 Benchmark: DSSim simulator core throughput
 
-Six scenarios
--------------
+Seven scenarios
+---------------
 1. timed-callbacks : N events at strictly increasing timestamps dispatched to
                      one generator; stresses schedule_event + time_queue pop/dispatch
 2. now-burst       : one generator emits N zero-time events via signal;
@@ -30,18 +30,23 @@ Six scenarios
 6. bucketed-burst  : K workers, L time buckets; event i is delivered to
                      worker (i % K) at time (i % L); stresses routed fan-out
                      and many-events-per-time-bucket dispatch
+7. future-reply    : a client sends each request with a fresh reply future to a
+                     server process and waits on the future, which the server
+                     finish()es; stresses future creation, the wait on a future
+                     and its termination (sim.cleanup() with both queues empty)
 
 Each scenario is measured for three DSSim configurations:
   - raw        : DSSimulation(layer2=None), schedule_event(), plain yield
   - LiteLayer2 : DSSimulation(layer2=LiteLayer2), sim.schedule(), yield from sim.gwait()
   - PubSubLayer2: DSSimulation(layer2=PubSubLayer2), sim.schedule() → DSProcess,
                   yield from sim.gwait(cond=AlwaysTrue)
+Scenario 7 has the PubSubLayer2 row only: futures (sim.future()) need PubSubLayer2.
 
 SimPy and salabim 23 are included once per scenario for comparison.
 
 Metrics per scenario
 --------------------
-- events/s  : N / mean wall-clock seconds
+- events/s  : N / mean wall-clock seconds (scenario 7: requests / s)
 - mean ms   : average wall-clock time over REPEATS runs
 - min ms    : fastest run (best-case, least OS noise)
 '''
@@ -63,6 +68,7 @@ N_EVENTS = 100_000  # logical events per scenario run
 REPEATS  = 20       # independent timed runs; we report mean + min
 BUCKET_PROC_COUNT = 10   # K (number of target processes) for scenario 6
 BUCKET_COUNT = 100       # L (number of time buckets) for scenario 6
+FUTURE_REQUESTS = 50_000  # requests (logical ops) for scenario 7; each one creates a future
 
 _simpy = None
 _salabim = None
@@ -606,6 +612,37 @@ def dssim_pubsub_bucketed_burst(n, k, l):
     assert sum(hits) == n, f'pubsub bucketed-burst: expected {n}, got {sum(hits)}'
 
 
+def dssim_pubsub_future_reply(n):
+    '''
+    A client sends N requests to a server process, each with a fresh reply
+    future (sim.future()), and waits on it with reply.gwait(); the server
+    resolves it with finish().  One request is in flight at a time, so the
+    queues are empty whenever finish() cleans the future up (sim.cleanup()).
+    Stresses future creation, the wait on a future and its termination.
+    '''
+    sim = DSSimulation(layer2=PubSubLayer2)
+    replied = 0
+
+    def server():
+        while True:
+            request, reply = yield from sim.gwait(cond=AlwaysTrue)
+            reply.finish(request)                   # resolve the client's future
+
+    def client(server_process):
+        nonlocal replied
+        for i in range(n):
+            reply = sim.future()
+            sim.signal((i, reply), server_process)  # hand the request over
+            yield from reply.gwait()                # woken when the server finishes it
+            if reply.value == i:
+                replied += 1
+
+    server_process = sim.schedule(0, server())      # prime server, get DSProcess
+    sim.schedule(0, client(server_process))         # client targets DSProcess
+    sim.run()
+    assert replied == n, f'pubsub future-reply: expected {n}, got {replied}'
+
+
 # ===========================================================================
 # SimPy
 # ===========================================================================
@@ -772,6 +809,38 @@ def simpy_bucketed_burst(n, k, l):
 
     env.run()
     assert sum(hits) == n, f'simpy bucketed-burst: expected {n}, got {sum(hits)}'
+
+
+def simpy_future_reply(n):
+    '''
+    A client sends N requests to a server process, each with a fresh reply
+    event (env.event(), SimPy's future), and waits on it; the server
+    resolves it with succeed().  The server waits on an inbox event, which
+    it renews for each request.
+    '''
+    env = _simpy.Environment()
+    replied = 0
+    inbox = {'ev': env.event()}
+
+    def server():
+        while True:
+            request, reply = yield inbox['ev']
+            inbox['ev'] = env.event()
+            reply.succeed(request)                  # resolve the client's future
+
+    def client():
+        nonlocal replied
+        for i in range(n):
+            reply = env.event()
+            inbox['ev'].succeed((i, reply))         # hand the request over
+            value = yield reply                     # woken when the server succeeds it
+            if value == i:
+                replied += 1
+
+    env.process(server())
+    env.process(client())
+    env.run()
+    assert replied == n, f'simpy future-reply: expected {n}, got {replied}'
 
 
 # ===========================================================================
@@ -970,6 +1039,42 @@ def salabim_bucketed_burst(n, k, l):
     assert sum(hits) == n, f'salabim bucketed-burst: expected {n}, got {sum(hits)}'
 
 
+def salabim_future_reply(n):
+    '''
+    A client sends N requests to a passive server component and passivates
+    until the server activates it with the reply.  salabim has no future:
+    its idiomatic request/reply hand-off is passivate()/activate() of the
+    requesting component itself (as in its clerk/customer models).
+    '''
+    env = _salabim.Environment(trace=False)
+    replied = [0]
+    inbox = [None]     # (client, request) being served
+    answer = [None]    # the server's reply
+    server_ref = [None]
+
+    class Server(_salabim.Component):
+        def process(self):
+            while True:
+                yield self.passivate()
+                client, request = inbox[0]
+                answer[0] = request
+                client.activate()                   # resolve the client's wait
+
+    class Client(_salabim.Component):
+        def process(self):
+            for i in range(n):
+                inbox[0] = (self, i)
+                server_ref[0].activate()            # hand the request over
+                yield self.passivate()              # woken when the server replies
+                if answer[0] == i:
+                    replied[0] += 1
+
+    server_ref[0] = Server(env=env)  # created first: passive before the first request
+    Client(env=env)
+    env.run()
+    assert replied[0] == n, f'salabim future-reply: expected {n}, got {replied[0]}'
+
+
 # ===========================================================================
 # main
 # ===========================================================================
@@ -979,7 +1084,8 @@ def _parse_args():
     )
     parser.add_argument(
         '--scenario',
-        choices=['all', 'timed-callbacks', 'now-burst', 'now-chain', 'generator-wakeup', 'cross-signal', 'bucketed-burst'],
+        choices=['all', 'timed-callbacks', 'now-burst', 'now-chain', 'generator-wakeup', 'cross-signal', 'bucketed-burst',
+                 'future-reply'],
         default='all',
         help='Run only a selected scenario (default: all).',
     )
@@ -1034,7 +1140,7 @@ if __name__ == '__main__':
             print(f'salabim requested but unavailable: {exc}')
 
     print(f'Python {sys.version.split()[0]}')
-    print(f'Parameters: N={N_EVENTS:,}  repeats={REPEATS}  K={BUCKET_PROC_COUNT}  L={BUCKET_COUNT}\n')
+    print(f'Parameters: N={N_EVENTS:,}  repeats={REPEATS}  K={BUCKET_PROC_COUNT}  L={BUCKET_COUNT}  requests={FUTURE_REQUESTS:,}\n')
     run_all = args.scenario == 'all'
 
     # ---- scenario 1 --------------------------------------------------------
@@ -1120,5 +1226,16 @@ if __name__ == '__main__':
             report('SimPy            ', N_EVENTS, *bench(simpy_bucketed_burst,        N_EVENTS, BUCKET_PROC_COUNT, BUCKET_COUNT))
         if run_salabim:
             report('salabim          ', N_EVENTS, *bench(salabim_bucketed_burst,      N_EVENTS, BUCKET_PROC_COUNT, BUCKET_COUNT))
+
+    # ---- scenario 7 --------------------------------------------------------
+    if run_all or args.scenario == 'future-reply':
+        print(f'\n=== Scenario 7: future-reply  (1 client + 1 server, reply via future, requests={FUTURE_REQUESTS:,}) ===')
+        # No raw / LiteLayer2 rows: futures (sim.future()) exist only in PubSubLayer2.
+        if args.with_dssim_pubsub and ACTIVE_TQ_VARIANTS:
+            report_dssim_tq('DSSim PubSub     ', FUTURE_REQUESTS, dssim_pubsub_future_reply, FUTURE_REQUESTS)
+        if run_simpy:
+            report('SimPy            ', FUTURE_REQUESTS, *bench(simpy_future_reply,         FUTURE_REQUESTS))
+        if run_salabim:
+            report('salabim          ', FUTURE_REQUESTS, *bench(salabim_future_reply,       FUTURE_REQUESTS))
 
     print()
