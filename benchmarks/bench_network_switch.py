@@ -9,7 +9,7 @@ Scenarios
 
 Implementations
 ---------------
-  dssim_pubsub      projects/network_switch.py
+  dssim_pubsub      projects/network_switch_pubsub.py
   dssim_lite_direct projects/network_switch_lite_direct.py
   simpy             projects/network_switch_simpy.py      (optional)
   salabim           projects/network_switch_salabim.py    (optional)
@@ -30,7 +30,7 @@ from dssim.timequeue import TQBinTree, TQBisect
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', 'projects'))
 
-import network_switch as pubsub_mod
+import network_switch_pubsub as pubsub_mod
 import network_switch_lite_direct as direct_mod
 
 
