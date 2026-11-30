@@ -23,7 +23,7 @@ from operator import is_
 from types import CoroutineType, GeneratorType
 from typing import List, Any, Union, Tuple, Callable, Generator, Coroutine, Optional, Iterator, Set, TYPE_CHECKING
 from dssim.timequeue import TQBinTree, NowQueue, ITimeQueue
-from dssim.timequeue.base import _subscriber_of, compacted, remove_identical, remove_same
+from dssim.timequeue.base import _subscriber_of, compacted, remove_identical
 from dssim.base import NumericType, TimeType, EventType, EventRetType, DSComponentSingleton, ISubscriber, IFuture
 from dssim.pubsub import SimPubsubMixin
 from dssim.pubsub.future import SimFutureMixin
@@ -349,29 +349,18 @@ class DSSimulation(DSComponentSingleton):  # basic schedule() for plain ISubscri
 
     def _cancel_timeout(self, time: TimeType, entry: Tuple[ISubscriber, EventType]) -> None:
         ''' Remove the timeout `entry` - the very tuple queued for absolute `time`, which
-        is not in the future - of a wait which ended before the timeout fired. A deadline
-        in the future the wait helpers cancel themselves: time_queue.cancel_element(),
-        O(1) amortized.
+        is not in the future - of a wait which ended before the timeout fired, or the
+        exception entry of a timeout context which is left. A deadline in the future
+        the callers cancel themselves: time_queue.cancel_element(), O(1) amortized.
 
         Only the bucket at `time` is touched: rebuilding the whole queue (O(n) per
         cancelled timeout) made many waiting processes O(n^2).
         '''
         if not self.time_queue.discard_element(time, entry) and time == self.time:
-            # Woken in the time step of the deadline, after the bucket was popped for
-            # dispatch: the entry is in now_queue and must not reach the next wait
-            # as a spurious timeout.
+            # Ended in the time step of the deadline, after the bucket was popped for
+            # dispatch: the entry is in now_queue and must not reach the process any
+            # more, as a spurious timeout.
             remove_identical(self.now_queue, entry)
-
-    def _unschedule(self, time: TimeType, element: Tuple[ISubscriber, EventType]) -> None:
-        ''' Remove one element made of the same objects as `element` which was
-        queued for absolute `time` and became stale.
-
-        Only the bucket at `time` is searched. When that bucket has already been
-        popped for dispatch (deadline in the current time step), the element is
-        looked for in now_queue: it must not reach its subscriber any more.
-        '''
-        if not self.time_queue.remove_element(time, element) and time == self.time:
-            remove_same(self.now_queue, element)
 
     def run(self, until: TimeType = float('inf'), future: EventType = object()) -> Tuple[float, int]:
         ''' This is the simulation machine. In a loop it takes first event and process it.

@@ -390,25 +390,26 @@ class TestSubscriberContext(unittest.TestCase):
 class TestTimeoutContext(unittest.TestCase):
 
     def test1_init(self):
-        from unittest.mock import call
         sim = Mock()
         cm = DSTimeoutContext(None, sim=sim)
         self.assertTrue(cm.time is None)
         self.assertTrue(cm.sim is sim)
+        sim.time_queue.add_element.assert_not_called()
         sim.schedule_event.assert_not_called()
 
-        sim = Mock()
+        # Queued directly, not by schedule_event(): the context keeps the very tuple to cancel it.
+        sim = Mock(time=7, pid='process')
         cm = DSTimeoutContext(0, sim=sim)
         self.assertTrue(cm.time == 0)
         self.assertTrue(cm.sim is sim)
-        sim.schedule_event.assert_has_calls([call(0, cm.exc),])
+        sim.time_queue.add_element.assert_called_once_with(7, ('process', cm.exc))
 
-        sim = Mock()
+        sim = Mock(time=7, pid='process')
         event = DSTimeoutContextError()
-        cm = DSTimeoutContext(0, event, sim=sim)
-        self.assertTrue(cm.time == 0)
+        cm = DSTimeoutContext(3, event, sim=sim)
+        self.assertTrue(cm.time == 3)
         self.assertTrue(cm.sim is sim)
-        sim.schedule_event.assert_has_calls([call(0, event),])
+        sim.time_queue.add_element.assert_called_once_with(10, ('process', event))
 
     def test2_reschedule(self):
         sim = DSSimulation()

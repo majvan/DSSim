@@ -1292,6 +1292,38 @@ class TestTimeoutContext(unittest.TestCase):
                 sim.run()
                 self.assertEqual(log, [('interrupted', 10)])
 
+    def test2b_nested_contexts_sharing_the_default_exception_keep_their_order(self):
+        ''' The inner context's cleanup removes its own entry, not the equal one of the
+        outer context: the outer exception keeps its place in the shared time step,
+        ahead of an event queued after it. '''
+        for tq in QUEUES:
+            with self.subTest(tq=tq.__name__):
+                sim = _sim(PubSubLayer2, tq)
+                log = []
+
+                def proc():
+                    outer = DSTimeoutContext(10, sim=sim)  # both use the default exception object
+                    try:
+                        yield from sim.gwait(3)
+                        inner = DSTimeoutContext(7, sim=sim)  # the outer deadline too
+                        yield from sim.gwait(2)
+                        inner.cleanup()
+                        yield from sim.gwait(100)
+                    except DSTimeoutContextError:
+                        log.append(('interrupted', sim.time))
+                    finally:
+                        outer.cleanup()
+
+                def other():
+                    yield from sim.gwait(1)
+                    yield from sim.gwait(9)  # due at 10, queued between the two contexts' entries
+                    log.append(('other woken', sim.time))
+
+                sim.schedule(0, proc())
+                sim.schedule(0, other())
+                sim.run()
+                self.assertEqual(log, [('interrupted', 10), ('other woken', 10)])
+
     def test3_exit_in_the_time_step_of_the_deadline(self):
         ''' The context's exception must not escape after the block it guarded. '''
         for tq in QUEUES:
@@ -1313,6 +1345,38 @@ class TestTimeoutContext(unittest.TestCase):
                 retval = sim.run()
                 self.assertEqual(log, [('in', 5, 'wake'), ('exit', 5, False), ('after', 15, None)])
                 self.assertEqual(retval[0], 15)
+
+    def test3b_copy_of_the_exception_sent_in_the_time_step_of_the_deadline(self):
+        ''' A copy of cm.exc sent by other code reaches the process, also in the time
+        step in which the context's own exception ended the block, whichever process
+        was scheduled first: the context removes only the entry it queued. '''
+        for tq in QUEUES:
+            for sender_first in (True, False):
+                with self.subTest(tq=tq.__name__, sender_first=sender_first):
+                    sim = _sim(PubSubLayer2, tq)
+                    log, cms = [], []
+
+                    def worker():
+                        with sim.timeout(5) as cm:
+                            cms.append(cm)
+                            yield from sim.gwait(100)
+                        log.append(('exit', sim.time, cm.interrupted()))
+                        try:
+                            ev = yield from sim.gwait(10)
+                            log.append(('after', sim.time, ev))
+                        except DSTimeoutContextError as e:
+                            log.append(('copy', sim.time, e is cm.exc))
+
+                    def sender():
+                        yield from sim.gwait(5)
+                        sim.signal(cms[0].exc, w)
+
+                    w = sim.process(worker())
+                    s = sim.process(sender())
+                    for p in ((s, w) if sender_first else (w, s)):
+                        p.schedule(0)
+                    sim.run()
+                    self.assertEqual(log, [('exit', 5, True), ('copy', 5, True)])
 
     def test4_reschedule_from_another_process(self):
         ''' As before, cleanup() removes the entry of the process running it. '''

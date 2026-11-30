@@ -173,7 +173,9 @@ def remove_identical(bucket: Deque[ElementType], element: ElementType) -> bool:
     Searched by identity at C speed; an equal element queued before it (e.g. a
     (pid, None) sent by the user next to a timeout) keeps its place.
     '''
-    if bucket and bucket[-1] is element:
+    if not bucket:
+        return False  # e.g. the drained now_queue after the exception of a timeout context
+    if bucket[-1] is element:
         bucket.pop()
         return True
     try:
@@ -188,7 +190,7 @@ def remove_same(bucket: Deque[ElementType], element: ElementType) -> bool:
     '''Remove the first element of `bucket` made of the same subscriber and event
     objects as `element`; return False if there is none.
 
-    For an entry rebuilt from its parts (e.g. (pid, exc) of a timeout context).
+    For an entry rebuilt from its parts (e.g. the start-up entry of a process).
     Searched by identity at C speed, so no __eq__ of queued objects is called.
     '''
     sub, event = element
@@ -271,11 +273,10 @@ class ITimeQueue(ABC):
         itself; return whether one was removed.
 
         The simulation uses it for entries which it queued itself and which went
-        stale (the start-up event of a process terminated before it started, the
-        exception of a timeout context), so it knows their time. Backends should
-        search only the bucket at `time`, by identity. This fallback keeps other
-        backends working through the O(n) delete_val(), which removes every
-        element equal to `element`.
+        stale (the start-up event of a process terminated before it started), so it
+        knows their time. Backends should search only the bucket at `time`, by
+        identity. This fallback keeps other backends working through the O(n)
+        delete_val(), which removes every element equal to `element`.
         '''
         count = self.event_count()
         self.delete_val(element)
@@ -283,7 +284,8 @@ class ITimeQueue(ABC):
 
     def cancel_element(self, time: TimeType, element: ElementType) -> None:
         '''Remove `element`, the very object queued at absolute `time` and still
-        queued there: the timeout of a wait woken before its deadline.
+        queued there: the timeout of a wait woken before its deadline, or the
+        exception of a timeout context left before its deadline.
 
         Backends should make it O(1) amortized, even in the middle of a long
         bucket (see LazyBucket).
@@ -296,9 +298,10 @@ class ITimeQueue(ABC):
         does.
 
         The timeout of a wait woken in the time step of its deadline (e.g. a
-        gwait(0) woken by a value) goes this way: it is in the bucket of the
-        current time, or that bucket was popped for dispatch already. Backends
-        should make it cheap for that bucket.
+        gwait(0) woken by a value) goes this way, as does the exception of a
+        timeout context left in that step: it is in the bucket of the current
+        time, or that bucket was popped for dispatch already. Backends should
+        make it cheap for that bucket.
         '''
         return self.remove_element(time, element, True)
 

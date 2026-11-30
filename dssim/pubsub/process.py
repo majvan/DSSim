@@ -623,23 +623,37 @@ class DSSubscriberContextManager:
 
 
 class DSTimeoutContext:
+    # The exception entry queued and not removed yet - the very (process, exc) tuple
+    # in the time queue - and its absolute time _at. Normally the only one; those
+    # queued by further processes (by their reschedule()) are kept in _others.
+    _entry: Optional[Tuple[ISubscriber, EventType]] = None
+    _at: TimeType
+    _others: Optional[List[Tuple[TimeType, Tuple[ISubscriber, EventType]]]] = None
+    _interrupted = False  # set by set_interrupted()
+
     def __init__(self, time: Optional[TimeType], exc: DSTimeoutContextError = DSTimeoutContextError(), *, sim: DSSimulation) -> None:
         self.sim = sim
         self.time = time
         self.exc = exc
-        self._interrupted: bool = False
-        # (sim.time, time, sim.pid) of each exception entry scheduled and not removed
-        # yet: schedule_event() queues (sim.pid, exc) at sim.time + time, so cleanup()
-        # looks into those buckets only. A reschedule() from another process records
-        # an entry of that process and leaves the owner's one queued, as before.
-        self._queued: List[Tuple[TimeType, TimeType, ISubscriber]] = []
         if time is not None:
-            self._schedule(time)
+            # What sim.schedule_event(time, exc) does; it does not return the tuple it queues.
+            at = sim.time + time
+            self._entry = entry = (sim.pid, exc)
+            self._at = at
+            sim.time_queue.add_element(at, entry)
 
     def _schedule(self, time: TimeType) -> None:
         sim = self.sim
-        self._queued.append((sim.time, time, sim.pid))
-        sim.schedule_event(time, self.exc)
+        at = sim.time + time
+        entry = (sim.pid, self.exc)
+        if self._entry is None:
+            self._entry = entry
+            self._at = at
+        elif self._others is None:  # the entry of another process is still queued
+            self._others = [(at, entry)]
+        else:
+            self._others.append((at, entry))
+        sim.time_queue.add_element(at, entry)
 
     def reschedule(self, time: TimeType) -> None:
         self.cleanup()
@@ -650,23 +664,42 @@ class DSTimeoutContext:
         ''' Remove the exception entries this context queued for the running process.
 
         As the former sweep of the whole queue for (sim.pid, exc) did, it removes the
-        entries of the process running cleanup() - each from its own bucket - and
-        leaves those queued for other processes (by their reschedule()). Unlike the
-        sweep, it leaves the equal entries of other contexts sharing the exception
-        object, e.g. of the enclosing one of nested contexts created with the default
-        exc, whose timeout the sweep lost.
+        entries of the process running cleanup() and leaves those queued for other
+        processes (by their reschedule()). Each goes as the very tuple queued, from
+        its own bucket, as a wait removes its timeout. An equal entry queued by other
+        code stays queued in its place: that of another context sharing the exception
+        object (e.g. the enclosing one of nested contexts created with the default
+        exc, whose timeout the sweep lost) or a copy of exc sent to the process.
         '''
-        if self.time is not None and self._queued:
-            sim = self.sim
-            pid, now = sim.pid, sim.time
-            kept = []
-            for scheduled_at, time, owner in self._queued:
-                at = scheduled_at + time
-                if owner is pid:
-                    sim._unschedule(at, (pid, self.exc))
-                elif at >= now:  # an earlier deadline has been dispatched already
-                    kept.append((scheduled_at, time, owner))
-            self._queued = kept
+        if self.time is not None:
+            entry = self._entry
+            if entry is not None:
+                sim = self.sim
+                if entry[0] is sim.pid:
+                    at = self._at
+                    if at > sim.time:  # before the deadline: O(1) amortized
+                        sim.time_queue.cancel_element(at, entry)
+                    else:
+                        sim._cancel_timeout(at, entry)
+                    self._entry = None
+                elif not self._at >= sim.time:  # dispatched already
+                    self._entry = None
+            if self._others is not None:
+                self._cleanup_others()
+
+    def _cleanup_others(self) -> None:
+        sim = self.sim
+        pid, now = sim.pid, sim.time
+        kept = []
+        for at, entry in self._others:
+            if entry[0] is pid:
+                if at > now:
+                    sim.time_queue.cancel_element(at, entry)
+                else:
+                    sim._cancel_timeout(at, entry)
+            elif at >= now:  # an earlier deadline has been dispatched already
+                kept.append((at, entry))
+        self._others = kept or None
 
     def set_interrupted(self) -> None:
         self._interrupted = True
