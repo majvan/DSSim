@@ -121,6 +121,10 @@ class _FilterWaitMixin:
 class DSFilter(_FilterWaitMixin, DSFuture, ICondition, CallableConditionMixin):
     '''Endpoint-driven filter (router) used as a leaf in circuit trees.'''
 
+    # finish() and fail() write whenever called: finished() is the signaled state, which
+    # reset() re-arms (see DSFuture.finish()).
+    _done_ignores_deliveries = False
+
     class SignalType(Enum):
         LATCH = 0
         REEVALUATE = 1
@@ -570,6 +574,9 @@ class _TwoPhasePlan:
 
 class DSCircuit(_FilterWaitMixin, DSFuture, ICondition, CallableConditionMixin):
     '''Logical circuit composed from filters and nested circuits.'''
+
+    # finish() and fail() write whenever called, as for DSFilter.
+    _done_ignores_deliveries = False
 
     SignalType = DSFilter.SignalType
     _NOTIFY = object()

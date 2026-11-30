@@ -21,7 +21,7 @@ from types import TracebackType
 from contextlib import contextmanager
 from functools import wraps
 import inspect
-from dssim.base import TimeType, EventType, EventRetType, SignalMixin, ISubscriber, is_closed
+from dssim.base import TimeType, EventType, EventRetType, SignalMixin, ISubscriber, is_closed, is_suspended
 from dssim.pubsub.base import CondType, AlwaysFalse, AlwaysTrue, DSAbortException, DSTransferableCondition, SubscriberMetadata, TestObject
 from dssim.pubsub.pubsub import DSSub, DSCallback, TrackEvent, DSPub
 from dssim.pubsub.future import DSFuture
@@ -107,11 +107,6 @@ class DSProcess(DSFuture, SignalMixin):
             # instead of for DSProcess. Routing through sim.send_object(p, _StartProcess)
             # switches pid context to the process and then restores it safely.
             return p.sim.send_object(p, _StartProcess)
-
-    # Set by abort() and by DSSimulation.send_object() when an exception propagated out
-    # of send(): the process did not end by returning, so its termination which follows
-    # removes everything still queued for it (see finish()).
-    _cleanup_on_finish = False
 
     def __init__(self, generator: Union[Generator, Coroutine], *args: Any, **kwargs: Any) -> None:
         ''' Initializes DSProcess. The input has to be a generator function. '''
@@ -205,7 +200,7 @@ class DSProcess(DSFuture, SignalMixin):
                     raise cond.exc
                 return cond
             with self.sim.observe_pre(cond):
-                conds = self.meta.cond  # capture ref: sim.cleanup() replaces self.meta.cond
+                conds = self.meta.cond  # capture ref: termination replaces self.meta.cond (reset_cond())
                 conds.push(cond)
                 try:
                     event = yield from self.sim._gwait_for_event(timeout, val)
@@ -216,7 +211,7 @@ class DSProcess(DSFuture, SignalMixin):
             if hasattr(cond, 'cond_value'):
                 return cond.cond_value()
             return event
-        conds = self.meta.cond  # capture ref: sim.cleanup() replaces self.meta.cond, so finally must use the original
+        conds = self.meta.cond  # capture ref: termination replaces self.meta.cond (reset_cond()), so finally must use the original
         conds.push(cond)
         try:
             event = yield from self.sim._gwait_for_event(timeout, val)
@@ -236,7 +231,7 @@ class DSProcess(DSFuture, SignalMixin):
                     raise cond.exc
                 return cond
             with self.sim.observe_pre(cond):
-                conds = self.meta.cond  # capture ref: sim.cleanup() replaces self.meta.cond
+                conds = self.meta.cond  # capture ref: termination replaces self.meta.cond (reset_cond())
                 conds.push(cond)
                 try:
                     event = await self.sim._wait_for_event(timeout, val)
@@ -247,7 +242,7 @@ class DSProcess(DSFuture, SignalMixin):
             if hasattr(cond, 'cond_value'):
                 return cond.cond_value()
             return event
-        conds = self.meta.cond  # capture ref: sim.cleanup() replaces self.meta.cond, so finally must use the original
+        conds = self.meta.cond  # capture ref: termination replaces self.meta.cond (reset_cond()), so finally must use the original
         conds.push(cond)
         try:
             event = await self.sim._wait_for_event(timeout, val)
@@ -268,7 +263,7 @@ class DSProcess(DSFuture, SignalMixin):
 
     def check_and_gwait(self, timeout: TimeType = float('inf'), cond: CondType = AlwaysFalse, val: EventRetType = True) -> Generator[EventType, EventType, EventType]:
         ''' Pre-check cond before waiting; return immediately if already satisfied. '''
-        conds = self.meta.cond  # capture ref: sim.cleanup() replaces self.meta.cond
+        conds = self.meta.cond  # capture ref: termination replaces self.meta.cond (reset_cond())
         conds.push(cond)
         try:
             signaled, event = conds.check(TestObject)
@@ -282,7 +277,7 @@ class DSProcess(DSFuture, SignalMixin):
 
     async def check_and_wait(self, timeout: TimeType = float('inf'), cond: CondType = AlwaysFalse, val: EventRetType = True) -> EventType:
         ''' Async variant of check_and_gwait. '''
-        conds = self.meta.cond  # capture ref: sim.cleanup() replaces self.meta.cond
+        conds = self.meta.cond  # capture ref: termination replaces self.meta.cond (reset_cond())
         conds.push(cond)
         try:
             signaled, event = conds.check(TestObject)
@@ -319,10 +314,11 @@ class DSProcess(DSFuture, SignalMixin):
         started, the base-class behaviour applies (send DSAbortException into
         the running generator).
 
-        Whenever the process terminates afterwards - also by returning after it
-        caught the exception - everything still queued for it is removed.
+        The exception ends the waits and timeout contexts it propagates through,
+        which remove what they queued (a context around a handler which catches it
+        stays). When the process terminates then - the exception propagated, or it
+        caught it and returned - the queues are not searched (see finish()).
         '''
-        self._cleanup_on_finish = True
         if not self.started():
             if exc is None:
                 exc = DSAbortException(self)
@@ -352,38 +348,44 @@ class DSProcess(DSFuture, SignalMixin):
     def finish(self, value: EventType) -> EventType:
         ''' Terminate the process with `value` (its return value when it returned).
 
-        A process which returned normally - its generator / coroutine has ended,
-        it was not aborted, no exception propagated out of it and it was not
-        finished before - is not cleaned up: the queues are not searched, so
-        terminating stays O(1) however many events are pending. What the
-        simulation queued on its behalf is gone already (a wait removes its
-        timeout, a timeout context its exception, and the start-up entry goes
-        here), but any other event still queued for it is delivered later and
-        ignored (see DSSimulation.cleanup()). Any other finish() - while the
-        generator is still suspended or running (e.g. called by another process),
-        after abort(), for a generator which died of an exception (see
-        DSSimulation.send_object()), or again - removes everything queued for the
-        process, as fail() always does.
+        Only a first termination which finds the generator / coroutine waiting at a
+        yield / await - finish() or fail() called by another process - removes
+        everything queued for the process (a look at every queued event at C speed,
+        and a second pass when it finds some): the waits and timeout contexts it
+        waits in did not remove what they queued.
+        Otherwise the queues are not searched, so terminating stays O(1) however many
+        events are pending: the generator returned or raised (also after abort()),
+        never started (its start-up entry goes here, from its time slot), runs (it
+        terminated itself, or a process it called synchronously terminated it: it
+        runs on - what it yields still becomes value, and a return finishes it again
+        - and its waits and timeout contexts remove their entries only as far as it
+        runs on, as once it waits again it is never resumed), or the process was
+        terminated before. Any other event still queued for it is delivered later and ignored
+        (see send() and DSSimulation.cleanup()).
         '''
-        returned = not self._finished and not self._cleanup_on_finish and is_closed(self.generator)
+        suspended = not self._finished and not is_closed(self.generator) and is_suspended(self.generator)
         self._finished = True
         self.value = value
         self._cleanup_starter()
-        if returned:
-            self.reset_cond()  # all that sim.cleanup() does besides purging the queues
-        else:
+        if suspended:
             self.sim.cleanup(self)
+        else:
+            self.reset_cond()  # all that sim.cleanup() does besides purging the queues
         # The last event is the process itself. This enables to wait for a process as an asyncio's Future
         self._finish_tx.signal(self)
         return value
 
     def fail(self, exc: Exception) -> Exception:
-        ''' Terminate the process with the exception `exc`; everything still queued
-        for it is removed. '''
+        ''' Terminate the process with the exception `exc`; what is still queued for
+        it is left or removed as by finish(). '''
+        suspended = not self._finished and not is_closed(self.generator) and is_suspended(self.generator)
         self._finished = True
         self.exc = exc
         self._cleanup_starter()
-        self.sim.cleanup(self)
+        if suspended:
+            self.sim.cleanup(self)
+        else:
+            self.reset_cond()
         self._finish_tx.signal(self)
         return exc
 

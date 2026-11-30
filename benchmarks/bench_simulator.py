@@ -33,7 +33,7 @@ Ten scenarios
 7. future-reply    : a client sends each request with a fresh reply future to a
                      server process and waits on the future, which the server
                      finish()es; stresses future creation, the wait on a future
-                     and its termination (sim.cleanup() with both queues empty)
+                     and its termination
 8. early-wakeup    : W watchdogs wait with a timeout (gwait), each deadline in a
                      time bucket of its own; a kicker wakes all W every time unit,
                      before their deadlines; stresses cancelling the timeout of a
@@ -831,8 +831,7 @@ def dssim_pubsub_future_reply(n):
     '''
     A client sends N requests to a server process, each with a fresh reply
     future (sim.future()), and waits on it with reply.gwait(); the server
-    resolves it with finish().  One request is in flight at a time, so the
-    queues are empty whenever finish() cleans the future up (sim.cleanup()).
+    resolves it with finish().  One request is in flight at a time.
     Stresses future creation, the wait on a future and its termination.
     '''
     sim = DSSimulation(layer2=PubSubLayer2)

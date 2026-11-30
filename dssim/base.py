@@ -15,6 +15,7 @@
 The base classes / intefaces / mixin for dssim framework.
 '''
 from __future__ import annotations
+import inspect
 from abc import ABC, abstractmethod
 from types import CoroutineType, GeneratorType
 from typing import Any, Tuple, Callable, Union, Optional, Generator, TYPE_CHECKING
@@ -58,6 +59,30 @@ def is_closed(schedulable: Any) -> bool:
         return schedulable.gi_frame is None
     if cls is CoroutineType:
         return schedulable.cr_frame is None
+    return False
+
+
+def is_created(schedulable: Any) -> bool:
+    ''' Whether the generator / coroutine `schedulable` has not run any of its code
+    yet (inspect's GEN_CREATED / CORO_CREATED state). Anything else counts as not
+    created. '''
+    cls = schedulable.__class__
+    if cls is GeneratorType:
+        return inspect.getgeneratorstate(schedulable) == inspect.GEN_CREATED
+    if cls is CoroutineType:
+        return inspect.getcoroutinestate(schedulable) == inspect.CORO_CREATED
+    return False
+
+
+def is_suspended(schedulable: Any) -> bool:
+    ''' Whether the generator / coroutine `schedulable` waits at a yield / await: it
+    started, did not end and is not running (inspect's GEN_SUSPENDED / CORO_SUSPENDED
+    state). Anything else counts as not suspended. '''
+    cls = schedulable.__class__
+    if cls is GeneratorType:
+        return inspect.getgeneratorstate(schedulable) == inspect.GEN_SUSPENDED
+    if cls is CoroutineType:
+        return inspect.getcoroutinestate(schedulable) == inspect.CORO_SUSPENDED
     return False
 
 

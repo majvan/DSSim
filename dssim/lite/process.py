@@ -23,7 +23,7 @@ import inspect
 import weakref
 from typing import Any, Optional, Union, Generator, Coroutine, TYPE_CHECKING
 
-from dssim.base import DSComponent, EventType, TimeType, ISubscriber, IFuture, is_closed
+from dssim.base import DSComponent, EventType, TimeType, ISubscriber, IFuture, is_closed, is_created
 from dssim.pubsub.base import DSAbortException
 
 if TYPE_CHECKING:
@@ -141,13 +141,15 @@ class SimLiteWaitMixin:
 
 
 class _Returned:
-    '''Takes the place of the generator / coroutine of a DSLiteProcess which returned.
+    '''Takes the place of the generator / coroutine of a terminated DSLiteProcess
+    which runs no more code: it ended (returned or raised), or it never ran any of
+    its code and was closed (see DSLiteProcess.finish()).
 
-    Such a process is not cleaned up (see DSLiteProcess.finish()), so the events
-    still queued for it are delivered. Sent into the ended generator, such an event
-    would raise StopIteration again and finish the process once more with None; a
-    coroutine would raise RuntimeError. This stand-in ignores it, and
-    DSLiteProcess.send() stays free of a "finished?" check on every live event.
+    Such a process is not cleaned up, so the events still queued for it are
+    delivered. Sent into the ended generator, such an event would raise
+    StopIteration again and finish the process once more with None; a coroutine
+    would raise RuntimeError. This stand-in ignores it, and DSLiteProcess.send()
+    stays free of a "finished?" check on every live event.
 
     The process is referenced weakly: a strong reference would make every process
     which returned a reference cycle (process -> stand-in -> process), which only
@@ -174,15 +176,13 @@ class DSLiteProcess(DSComponent, ISubscriber, IFuture):
     The wrapped generator/coroutine is scheduled as an ISubscriber and receives
     events via ``send(event)``.
     '''
-    # Set by abort() and by DSSimulation.send_object() when an exception propagated out
-    # of send(): the process did not end by returning, so its termination which follows
-    # removes everything still queued for it (see finish()).
-    _cleanup_on_finish = False
-
     def __init__(self, schedulable: Union[Generator, Coroutine], *args: Any, **kwargs: Any) -> None:
         self._schedulable = schedulable
         self._scheduled = False
-        self._started = False
+        # False, then the time schedule() queued the start-up entry for, then True once
+        # started (see send()): a process terminated before it started removes that entry
+        # from its time slot. A started process holds no time object.
+        self._started: Union[bool, TimeType] = False
         self._finished = False
         self.value: EventType = None
         self.exc: Optional[Exception] = None
@@ -204,56 +204,92 @@ class DSLiteProcess(DSComponent, ISubscriber, IFuture):
     def schedule(self, time: TimeType = 0) -> "DSLiteProcess":
         if not self._scheduled:
             self._scheduled = True
-            self.sim.schedule_event(time, None, self)
+            # sim.schedule_event(time, None, self) inlined: it saves a call on every spawn,
+            # and the time the start-up entry is queued for is kept (see _retire()).
+            sim = self.sim
+            start = sim.time + time
+            if self._started is False:  # not started already by an event sent to it
+                self._started = start
+            sim.time_queue.add_element(start, (self, None))
         return self
 
     def signal(self, event: EventType) -> None:
         self.sim.signal(event, self)
 
     def started(self) -> bool:
-        return self._started
+        return self._started is True
 
     def finished(self) -> bool:
         return self._finished
 
+    def _retire(self) -> bool:
+        ''' Put the stand-in in place of a generator / coroutine which has not ended
+        but runs no more code, and return True: one which never ran any of its code
+        is closed first (that runs none of it, and a coroutine closed so is not
+        reported as never awaited), and the start-up entry its own schedule()
+        queued, while still queued, is removed from its time slot (any other is
+        delivered to the stand-in, a no-op); one replaced at an earlier termination
+        stays replaced. One which is suspended or running is left in place: False.
+        '''
+        schedulable = self._schedulable
+        if schedulable.__class__ is _Returned:
+            return True
+        if not is_created(schedulable):
+            return False  # suspended or running
+        schedulable.close()
+        start = self._started
+        if start is not True and start is not False:
+            # Only its time slot is searched. An entry taken out for dispatch already is
+            # left in now_queue and delivered to the stand-in, a no-op.
+            self.sim.time_queue.remove_element(start, (self, None))
+            self._started = False
+        # True: a first event sent to it failed (e.g. not None) and it has not run since;
+        # where its start-up entry is queued is not known, it is delivered to the stand-in.
+        self._schedulable = _Returned(self)
+        return True
+
     def finish(self, value: EventType) -> EventType:
         ''' Terminate the process with `value` (its return value when it returned).
 
-        A process which returned normally - its generator / coroutine has ended,
-        it was not aborted, no exception propagated out of it and it was not
-        finished before - is not cleaned up: the queues are not searched, so
-        terminating stays O(1) however many events are pending. Its wait timeouts
-        are gone already (a wait removes its own), but any other event still queued
-        for it is delivered later and ignored: the ended generator / coroutine is
-        replaced by a stand-in which keeps value and started() as they are (see
-        DSSimulation.cleanup()). Any other finish() - while the generator is still
-        suspended or running (e.g. called by another process, which leaves the
-        generator to be resumed by later events), after abort(), for a generator
-        which died of an exception (see DSSimulation.send_object()), or again -
-        removes everything queued for the process, as fail() always does.
+        When the generator / coroutine runs no more code - it returned or raised
+        (also after abort()), it never ran any of its code (it is closed now, and the
+        start-up entry its own schedule() queued removed from its time slot), or the
+        stand-in took its place at an earlier termination - the queues are not
+        searched, so terminating stays O(1) however many events are pending. Its
+        wait timeouts are gone already (a wait removes its own), and any other event
+        still queued for it is delivered later and ignored: a stand-in takes the
+        place of the generator / coroutine and keeps value and started() as they are
+        (see DSSimulation.cleanup()). Every finish() while the generator is suspended
+        or running - e.g. called by another process, also again - removes everything
+        queued for the process, as fail() does then: an event queued before must not
+        resume the generator, which events sent later still can.
         '''
-        returned = not self._finished and not self._cleanup_on_finish and is_closed(self._schedulable)
         self._finished = True
         self.value = value
-        if returned:
+        if is_closed(self._schedulable):  # returned or raised: the common case first
             self._schedulable = _Returned(self)
-        else:
+        elif not self._retire():
             self.sim.cleanup(self)
         return value
 
     def fail(self, exc: Exception) -> Exception:
-        ''' Terminate the process with the exception `exc`; everything still queued
-        for it is removed. '''
+        ''' Terminate the process with the exception `exc`; what is still queued for
+        it is left or removed as by finish(). '''
         self._finished = True
         self.exc = exc
-        self.sim.cleanup(self)
+        if is_closed(self._schedulable):
+            self._schedulable = _Returned(self)
+        elif not self._retire():
+            self.sim.cleanup(self)
         return exc
 
     def abort(self, exc: Optional[Exception] = None) -> None:
         if exc is None:
             exc = DSAbortException(self)
-        self._cleanup_on_finish = True  # its termination removes what is still queued for it (see finish())
-        if not self.started():
+        if not self.started() or is_created(self._schedulable):
+            # It has not run any of its code - also when its generator / coroutine refused
+            # a first event sent to it - so it waits at no yield / await the exception
+            # could be raised at.
             self.fail(exc)
             return
         self.signal(exc)

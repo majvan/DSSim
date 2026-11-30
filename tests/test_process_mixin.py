@@ -545,6 +545,11 @@ class TestSim(unittest.TestCase):
         self.assertEqual(self.sim.time_queue.event_count(), 1)
         process.abort(DSAbortException(testing=-1)),
         num_events = self.sim.run(3)
+        self.assertTrue(process.finished())
+        self.assertIsInstance(process.value, DSAbortException)  # it caught the exception and returned it
+        # The event left for it stays queued (at inf, never delivered) until removed explicitly.
+        self.assertEqual(self.sim.time_queue.event_count(), 1)
+        self.sim.cleanup(process)
         self.assertEqual(self.sim.time_queue.event_count(), 0)
 
     def test9_gsleep_ignores_events_until_timeout(self):

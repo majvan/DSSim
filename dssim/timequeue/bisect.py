@@ -205,11 +205,11 @@ class TQBisect(ITimeQueue):
     def delete_sub(self, sub: ISubscriber) -> None:
         '''Delete all queued events targeted to the provided subscriber.
 
-        sim.cleanup() calls it whenever a process or future terminates, when
-        normally nothing is queued for it any more. So a look over all elements
-        at C speed comes first - this keeps every termination O(n) in the number
-        of queued events, the price of removing exactly what is queued for the
-        subscriber without bookkeeping on the hot path (see TQBinTree.delete_sub()).
+        sim.cleanup() calls it, e.g. for a process terminated while its generator
+        waits. A look over all elements at C speed comes first - this keeps such a
+        call O(n) in the number of queued events, the price of removing exactly
+        what is queued for the subscriber without bookkeeping on the hot path
+        (see TQBinTree.delete_sub()).
         Only when it finds some are they located (at C speed too) and removed
         from their buckets, instead of rebuilding the whole queue. An empty queue
         is not looked at at all (see _subscriber_of in timequeue/base.py for the look).

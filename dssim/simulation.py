@@ -252,12 +252,12 @@ class DSSimulation(DSComponentSingleton):  # basic schedule() for plain ISubscri
                 raise
             retval = None
         except BaseException:
-            # A process out of which an exception propagated did not return: its generator /
-            # coroutine may have died of it, and the event which finishes it later must clean
-            # it up (see DSProcess.finish()). Only classes declaring the flag get it. Mere
-            # attribute access - for DSSim's classes, generators and coroutines no Python
-            # function runs - so at the recursion limit the exception is not replaced by a
-            # RecursionError.
+            # A subscriber class declaring _cleanup_on_finish gets it set when an exception
+            # other than StopIteration or ValueError propagated out of its send(). No DSSim
+            # class declares it: DSSim's processes decide at termination from the state of
+            # their generator (see DSProcess.finish()). Mere attribute access - for DSSim's
+            # classes, generators and coroutines no Python function runs - so at the
+            # recursion limit the exception is not replaced by a RecursionError.
             if hasattr(subscriber.__class__, '_cleanup_on_finish'):
                 subscriber._cleanup_on_finish = True
             raise
@@ -281,28 +281,39 @@ class DSSimulation(DSComponentSingleton):  # basic schedule() for plain ISubscri
         ''' Remove every event queued for `subscriber` (default: the running process)
         and reset its condition, if it has one.
 
-        This runs when a subscriber terminates in any other way than by returning:
-        fail(), abort(), a DSFuture (or DSCircuit) finishing, finish() called on a
-        process whose generator is still suspended (e.g. by another process), and
-        the termination of a process out of which an exception propagated before.
-        It looks at every queued event (at C speed) first, so it is O(queue
-        length): many such terminations while many events are queued - e.g. many
-        futures finished by set_result() - still add up to O(n^2), at C speed.
+        DSSim calls it when a process is terminated - finish() or fail(), e.g. called
+        by another process - while its generator / coroutine waits at a yield /
+        await: the waits and timeout contexts it waits in did not remove what they
+        queued. That holds for a DSProcess only at its first termination (after it,
+        send() ignores every event) and for every one of a DSLiteProcess, also
+        while its generator runs (an event queued before must not resume it). DSSim
+        also cleans up a subscriber which is neither a process, a future nor a
+        generator / coroutine and raised StopIteration (see _returned()). It looks
+        at every queued event (at C speed) first, so it is O(queue length).
 
-        A process (DSProcess, DSLiteProcess) or a raw generator / coroutine which
-        returns normally is not cleaned up, which keeps its termination O(1) however
-        many events are pending. What the simulation queued on its behalf is gone
-        already: each wait removes its timeout (unless a None woke it in the time
-        step of its deadline, ahead of its own timeout), a timeout context its
-        exception, and the start-up entry goes on termination. Any other event
-        still queued for it - sent by other code, or scheduled by the process for
-        itself - stays queued and is ignored when delivered. Until then such events
-        count in event_count() and keep the subscriber referenced, and a live event
-        due at an equal time joins the time slot such an event made, so sim.time
-        takes the type of that event's time (e.g. 3.0 or Fraction(3) instead of 3).
-        Delivered, they count in num_events, the last of them can be the time run()
-        returns, and run(future=m) stops on a marker m addressed to such a process.
-        Call sim.cleanup(process) to remove them right away.
+        No other termination is cleaned up, which keeps it O(1) however many events
+        are pending: a process or a raw generator / coroutine which returns, a
+        process ended by an exception or by abort(), a DSProcess terminated while its
+        generator runs, a process terminated before it started (only the time slot
+        of its start-up entry is searched), and a future finishing or failing. Of
+        what the simulation queued on a process' behalf, each wait removes its
+        timeout (unless a None event woke it before its deadline) and a timeout
+        context its exception, as far as the generator runs on (a DSProcess which
+        waits again after its termination is never resumed); the start-up entry goes
+        on termination (one taken out for dispatch already is delivered as a no-op,
+        and so is the one of a DSLiteProcess which was queued other than by its
+        schedule(), which an earlier event reached or whose generator other code
+        closed). Any other event still queued for it - sent by other code, or
+        scheduled by the process for itself - stays queued and is ignored when
+        delivered: a terminated process ignores what is delivered to it, and so does
+        a DSFuture (or asyncio Future) once finished, while a circuit or filter
+        handles every event delivered to it in its own send(). Until then such events count in
+        event_count() and keep the subscriber referenced, and a live event due at an
+        equal time joins the time slot such an event made, so sim.time takes the
+        type of that event's time (e.g. 3.0 or Fraction(3) instead of 3). Delivered,
+        they count in num_events, the last of them can be the time run() returns,
+        and run(future=m) stops on a marker m addressed to such a subscriber. Call
+        sim.cleanup(subscriber) to remove them right away.
         '''
         subscriber = subscriber or self.pid
         # The subscriber has finished.
@@ -312,14 +323,11 @@ class DSSimulation(DSComponentSingleton):  # basic schedule() for plain ISubscri
         # Reset the condition if the subscriber supports it
         if hasattr(subscriber, 'reset_cond'):
             subscriber.reset_cond()
-        # Remove all the events for this subscriber. This runs on the terminations
-        # listed above, when normally nothing is queued for it any more (stale wait
-        # timeouts are removed one by one), so the queues are edited only after a
-        # C-speed look found something to remove. That look still visits every
-        # queued event: such a termination costs O(n) in the number of queued
-        # events (tens of ns each), as events queued for the subscriber by other
-        # code are not tracked - which would cost on every scheduled event. An empty
-        # queue is not looked at at all (see _subscriber_of in timequeue/base.py).
+        # Remove all the events for this subscriber. The queues are edited only after a
+        # C-speed look found something to remove. That look visits every queued event
+        # (tens of ns each), as events queued for the subscriber by other code are not
+        # tracked - which would cost on every scheduled event. An empty queue is not
+        # looked at at all (see _subscriber_of in timequeue/base.py).
         if self.now_queue and any(map(is_, map(_subscriber_of, self.now_queue), repeat(subscriber))):
             self.now_queue = NowQueue(item for item in compacted(self.now_queue) if item[0] is not subscriber)
         self.time_queue.delete_sub(subscriber)

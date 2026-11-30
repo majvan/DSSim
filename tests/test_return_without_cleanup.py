@@ -12,15 +12,18 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 '''
-Tests for terminating by returning.
+Tests for terminating without searching the queues.
 
 A process (DSProcess, DSLiteProcess) or a raw generator / coroutine which
-returns normally is not cleaned up: terminating does not search the queues, so
-it stays O(1) however many events are pending. The events still queued for it
-are delivered later and ignored. Every other termination - fail(), abort(),
-finish() while the generator is suspended, the termination of a process out of
-which an exception propagated, a DSFuture finishing, an explicit sim.cleanup() -
-still removes everything queued for the subscriber.
+returns, a process ended by an exception or by abort(), a process terminated
+before it started, a DSProcess which terminates itself, and a future (DSFuture,
+DSCircuit, an asyncio Future) finishing or failing are not cleaned up:
+terminating does not search the queues, so it stays O(1) however many events are
+pending. The events still queued for the subscriber are delivered later and
+ignored; a finished DSFuture ignores what is delivered to it, while a circuit
+evaluates it. Only finish() or fail() of a process whose generator waits (e.g.
+called by another process; for a DSLiteProcess also while it runs) and an
+explicit sim.cleanup() remove everything queued for the subscriber.
 '''
 import gc
 import sys
@@ -29,6 +32,7 @@ import weakref
 from unittest.mock import Mock
 
 from dssim import DSAgent, DSSimulation, LiteLayer2, PubSubLayer2, TQBinTree, TQBisect, DSAbortException
+from dssim.base import is_closed
 from dssim.pubsub import DSTrackableEvent
 from dssim.pubsub.parity.asyncio import DSAsyncSimulation
 
@@ -498,7 +502,8 @@ class TestReturnedCoroutines(unittest.TestCase):
 
 
 # ---------------------------------------------------------------------------
-# Every other termination is still cleaned up
+# Other terminations: no search once the generator runs no more code; a kill
+# while it is suspended is still cleaned up
 # ---------------------------------------------------------------------------
 
 class TestOtherTerminations(unittest.TestCase):
@@ -579,7 +584,9 @@ class TestOtherTerminations(unittest.TestCase):
                 self.assertEqual(sim.time_queue.event_count(), 0)
 
     def test3_return_after_abort(self):
-        ''' A process which catches the abort and returns later is cleaned up then. '''
+        ''' A process which catches the abort and returns later is not cleaned up: the
+        abort ended its wait, which removed its timeout, and the event other code queued
+        for it is delivered later and ignored. '''
         for lname, layer, style, tq in self._proc_kinds():
             with self.subTest(layer=lname, style=style, tq=tq.__name__):
                 sim = _sim(layer, tq)
@@ -591,6 +598,7 @@ class TestOtherTerminations(unittest.TestCase):
                     except DSAbortException:
                         log.append(('aborted', sim.time))
                         yield from sim.gwait(3)
+                        log.append(('returns', sim.time))
                         return 'after abort'
 
                 async def c():
@@ -599,16 +607,19 @@ class TestOtherTerminations(unittest.TestCase):
                     except DSAbortException:
                         log.append(('aborted', sim.time))
                         await sim.wait(3)
+                        log.append(('returns', sim.time))
                         return 'after abort'
 
                 p = self._spawn(sim, lname, g() if style == 'generator' else c())
                 sim.run(1)
                 sim.schedule_event(50, 'pending', p)
+                cleanup = _count_cleanups(sim)
                 p.abort()
                 retval = sim.run()
-                self.assertEqual(log, [('aborted', 1)])
-                self.assertEqual(p.value, 'after abort')
-                self.assertEqual(retval[0], 4)
+                self.assertEqual(log, [('aborted', 1), ('returns', 4)])
+                self.assertEqual(p.value, 'after abort')  # kept when 'pending' arrives
+                cleanup.assert_not_called()
+                self.assertEqual(retval[0], 51)  # 'pending' delivered and ignored
                 self.assertEqual(sim.time_queue.event_count(), 0)
 
     def test4_raised_value_error(self):
@@ -626,13 +637,19 @@ class TestOtherTerminations(unittest.TestCase):
 
                 p = self._spawn(sim, lname, g() if style == 'generator' else c())
                 sim.schedule_event(5, 'pending', p)
+                cleanup = _count_cleanups(sim)
                 with self.assertRaises(ValueError):
                     sim.run()
                 self.assertIsInstance(p.exc, ValueError)
-                self.assertEqual(sim.time_queue.event_count(), 0)
+                cleanup.assert_not_called()
+                self.assertEqual(sim.time_queue.event_count(), 1)  # 'pending' is left for it
+                self.assertEqual(sim.run()[0], 5)  # delivered and ignored
+                self.assertIsInstance(p.exc, ValueError)
+                self.assertTrue(p.finished())
 
     def test5_finish_again(self):
-        ''' A second finish() of a process which returned cleans it up. '''
+        ''' A second finish() of a process which returned does not search the queues
+        either; it sets the value, and the event left for the process stays ignored. '''
         for lname, layer, style, tq in self._proc_kinds():
             with self.subTest(layer=lname, style=style, tq=tq.__name__):
                 sim = _sim(layer, tq)
@@ -649,11 +666,18 @@ class TestOtherTerminations(unittest.TestCase):
                 sim.schedule_event(5, 'left', p)
                 sim.run(2)
                 self.assertEqual(sim.time_queue.event_count(), 1)
+                cleanup = _count_cleanups(sim)
                 p.finish('again')
-                self.assertEqual(sim.time_queue.event_count(), 0)
+                cleanup.assert_not_called()
+                self.assertEqual(sim.time_queue.event_count(), 1)
+                self.assertEqual(p.value, 'again')
+                self.assertEqual(sim.run()[0], 5)
                 self.assertEqual(p.value, 'again')
 
     def test6_abort_before_start(self):
+        ''' No code of the process runs. Its start-up entry is removed from its bucket;
+        the queues are not searched, so the event other code queued for it is delivered
+        later and ignored. '''
         for lname, layer, style, tq in self._proc_kinds():
             with self.subTest(layer=lname, style=style, tq=tq.__name__):
                 sim = _sim(layer, tq)
@@ -668,19 +692,26 @@ class TestOtherTerminations(unittest.TestCase):
                     await sim.wait(1)
 
                 schedulable = g() if style == 'generator' else c()
-                p = self._spawn(sim, lname, schedulable, time=3)
-                sim.schedule_event(5, 'pending', p)
-                p.abort()
-                self.assertEqual(sim.time_queue.event_count(), 0)
-                sim.run()
-                self.assertEqual(ran, [])
-                self.assertTrue(p.finished() and not p.started())
-                schedulable.close()  # never started: no "never awaited" warning
+                try:
+                    p = self._spawn(sim, lname, schedulable, time=3)
+                    sim.schedule_event(5, 'pending', p)
+                    cleanup = _count_cleanups(sim)
+                    p.abort()
+                    cleanup.assert_not_called()
+                    self.assertEqual(sim.time_queue.event_count(), 1)  # the start-up entry went
+                    self.assertEqual(sim.run()[0], 5)
+                    self.assertEqual(ran, [])
+                    self.assertTrue(p.finished() and not p.started())
+                    if lname == 'lite':
+                        self.assertTrue(is_closed(schedulable))  # closed by the abort: no "never awaited" warning
+                finally:
+                    schedulable.close()  # a DSProcess leaves it as it is; a failed check leaves it too
 
     def test7_exception_caught_by_another_process(self):
         ''' A process out of which an exception propagated did not return: when a later
         event finishes it (sent into the ended generator, it raises StopIteration), the
-        process is cleaned up. Here the exception went into a process which caught it. '''
+        queues are not searched. Here the exception went into a process which caught it;
+        the generator ran its finally blocks as the exception left it. '''
         for lname, layer in (('pubsub', PubSubLayer2), ('lite', LiteLayer2)):
             for tq in QUEUES:
                 with self.subTest(layer=lname, tq=tq.__name__):
@@ -706,14 +737,16 @@ class TestOtherTerminations(unittest.TestCase):
 
                     procs['s'] = self._spawn(sim, lname, server())
                     sim.schedule(0, client())
+                    cleanup = _count_cleanups(sim)
                     retval = sim.run()
-                    self.assertEqual(log, [('caught', 1, False), ('finished', 4, True, 0)])
-                    self.assertEqual(retval[0], 4)
+                    self.assertEqual(log, [('caught', 1, False), ('finished', 4, True, 2)])
+                    cleanup.assert_not_called()
+                    self.assertEqual(retval[0], 51)  # 'late' and 'later' delivered and ignored
                     self.assertIsNone(procs['s'].value)
 
     def test8_run_raised_and_resumed(self):
         ''' The exception propagated out of run(). Resumed, the next event for the process
-        finishes it, which cleans it up. '''
+        finishes it, without searching the queues: the later event is ignored. '''
         for lname, layer in (('pubsub', PubSubLayer2), ('lite', LiteLayer2)):
             for tq in QUEUES:
                 with self.subTest(layer=lname, tq=tq.__name__):
@@ -729,20 +762,46 @@ class TestOtherTerminations(unittest.TestCase):
                     with self.assertRaises(KeyError):
                         sim.run()
                     self.assertFalse(p.finished())
-                    self.assertEqual(sim.run()[0], 3)
+                    cleanup = _count_cleanups(sim)
+                    self.assertEqual(sim.run()[0], 30)
                     self.assertTrue(p.finished())
+                    cleanup.assert_not_called()
                     self.assertEqual(sim.time_queue.event_count(), 0)
+
+    def test9_uncaught_abort_and_task_cancel(self):
+        ''' The exception of abort() - also of the asyncio parity Task.cancel() - ends the
+        wait and propagates out of the process, which fails without searching the queues;
+        the event other code queued for it is delivered later and ignored. '''
+        for how in ('abort', 'cancel'):
+            for tq in QUEUES:
+                with self.subTest(how=how, tq=tq.__name__):
+                    if how == 'abort':
+                        sim = _sim(PubSubLayer2, tq)
+                        p = sim.schedule(0, (lambda: (yield from sim.gwait(10)))())
+                    else:
+                        sim = DSAsyncSimulation(timequeue=tq)
+                        p = sim.create_task((lambda: sim.sleep(10))())
+                    sim.run(1)
+                    sim.schedule_event(5, 'pending', p)
+                    _forbid_cleanup(sim)
+                    p.abort() if how == 'abort' else p.cancel()
+                    self.assertIsInstance(p.exc, DSAbortException)
+                    self.assertTrue(p.finished())
+                    self.assertEqual(sim.time_queue.event_count(), 1)  # 'pending': its timeout went
+                    self.assertEqual(sim.run()[0], 6)
+                    self.assertIsInstance(p.exc, DSAbortException)
 
 
 # ---------------------------------------------------------------------------
-# Futures keep their semantics
+# Futures: finishing does not search the queues; a finished future ignores
+# what is delivered to it
 # ---------------------------------------------------------------------------
 
 class TestFutures(unittest.TestCase):
 
     def test1_none_result_then_later_signals(self):
-        ''' finished() is value based: finish(None) does not finish a future, a later
-        signal does; each one finishes it again (the last writer wins). '''
+        ''' finish(None) finishes a future: a None result counts. The values delivered
+        later are ignored (the first writer wins), and so is an event queued before. '''
         for tq in QUEUES:
             with self.subTest(tq=tq.__name__):
                 sim = _sim(PubSubLayer2, tq)
@@ -762,11 +821,14 @@ class TestFutures(unittest.TestCase):
                         log.append((value, sim.time, fut.value, fut.finished()))
 
                 sim.schedule(0, p())
-                self.assertEqual(sim.run(), (3, 10))
-                self.assertEqual(log, [('finish(None)', 1, False, 0), ('woken', 1, True, None),
-                                       ('x', 2, 'x', True), ('y', 3, 'y', True)])
+                self.assertEqual(sim.run(), (4, 9))  # 'x', 'y' and 'late' delivered, no finish signal
+                self.assertEqual(log, [('finish(None)', 1, True, 1), ('woken', 1, True, None),
+                                       ('x', 2, None, True), ('y', 3, None, True)])
+                self.assertIsNone(fut.value)
 
-    def test2_events_queued_for_a_future_are_removed(self):
+    def test2_events_queued_for_a_future_are_ignored(self):
+        ''' The first event delivered finishes the future; the events queued for it
+        stay queued and are ignored when delivered. '''
         for tq in QUEUES:
             with self.subTest(tq=tq.__name__):
                 sim = _sim(PubSubLayer2, tq)
@@ -774,13 +836,13 @@ class TestFutures(unittest.TestCase):
                 sim.signal('now', fut)
                 sim.schedule_event(1, 'first', fut)
                 sim.schedule_event(5, 'late', fut)
-                self.assertEqual(sim.run(), (0, 2))  # 'now' finishes it, the finish signal
+                self.assertEqual(sim.run(), (5, 4))  # 'now', the finish signal, 'first', 'late'
                 self.assertEqual(fut.value, 'now')
                 self.assertEqual(sim.time_queue.event_count(), 0)
 
-    def test3_every_future_is_cleaned_up(self):
+    def test3_no_future_searches_the_queues(self):
         ''' DSFuture.finish() / fail() - also as inherited by circuits and the asyncio
-        parity Future - remove everything queued for the future. '''
+        parity Future - leave what is queued for the future. '''
         def plain(sim):
             return sim.future()
 
@@ -796,13 +858,50 @@ class TestFutures(unittest.TestCase):
                     sim = DSAsyncSimulation() if make is asyncio_future else DSSimulation()
                     fut = make(sim)
                     sim.schedule_event(5, 'late', fut)
-                    cleanup = _count_cleanups(sim)
+                    _forbid_cleanup(sim)
                     if how == 'finish':
                         fut.finish('r')
+                        self.assertEqual(fut.value, 'r')
                     else:
                         fut.fail(KeyError('k'))
-                    cleanup.assert_called_once_with(fut)
-                    self.assertEqual(sim.time_queue.event_count(), 0)
+                        self.assertIsInstance(fut.exc, KeyError)
+                    self.assertEqual(sim.time_queue.event_count(), 1)
+
+    def test4_delivery_to_a_finished_future_is_ignored(self):
+        ''' A delivered event (also abort(), which delivers its exception) does not finish
+        a finished future again; explicit finish() and fail() calls still set a new value
+        or exception and signal the finish endpoint. '''
+        for tq in QUEUES:
+            with self.subTest(tq=tq.__name__):
+                sim = _sim(PubSubLayer2, tq)
+                fut = sim.future()
+                log = []
+
+                def watcher():
+                    with sim.observe_pre(fut):
+                        while True:
+                            yield from sim.gwait(cond=lambda e: e is fut)
+                            log.append((sim.time, fut.value, type(fut.exc).__name__))
+
+                def driver():
+                    fut.finish('explicit')
+                    yield from sim.gwait(1)
+                    sim.signal('delivered', fut)
+                    fut.abort()
+                    yield from sim.gwait(1)
+                    fut.finish('explicit again')
+                    yield from sim.gwait(1)
+                    fut.fail(KeyError('k'))
+                    yield from sim.gwait(1)
+                    sim.signal('delivered after fail', fut)
+
+                sim.schedule(0, watcher())
+                sim.schedule(0, driver())
+                _forbid_cleanup(sim)
+                sim.run(10)
+                self.assertEqual(log, [(0, 'explicit', 'NoneType'), (2, 'explicit again', 'NoneType'),
+                                       (3, 'explicit again', 'KeyError')])
+                self.assertEqual(fut.value, 'explicit again')
 
 
 if __name__ == '__main__':

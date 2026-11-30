@@ -15,10 +15,11 @@
 Tests for removing stale entries from the queues without rebuilding them.
 
 A wait woken before its deadline removes exactly its own timeout entry from
-its bucket, and a subscriber which is cleaned up on termination (a future, a
-failed or aborted process) first checks at C speed whether anything is queued
-for it at all. The results must stay those of the former whole-queue rebuilds.
-A process which returns normally is not cleaned up at all, see
+its bucket, and a subscriber which is cleaned up (a process terminated while
+its generator is suspended, or by an explicit sim.cleanup()) first checks at C
+speed whether anything is queued for it at all. The results must stay those of
+the former whole-queue rebuilds. A process which returns, one ended by an
+exception or by abort(), and a future finishing are not cleaned up at all, see
 test_return_without_cleanup.py.
 '''
 import random
@@ -1001,9 +1002,9 @@ class TestCancelledTimeouts(unittest.TestCase):
 
 class TestTermination(unittest.TestCase):
 
-    def test1_cleanup_rebuilds_nothing_when_nothing_is_queued(self):
-        ''' Returning processes, aborted processes and finishing futures: nothing is queued
-        for them any more, so no bucket is rebuilt. '''
+    def test1_terminations_rebuild_no_bucket(self):
+        ''' Returning processes, aborted processes and finishing futures do not search the
+        queues, so no bucket is rebuilt. '''
         for lname, layer, tq in _combos():
             with self.subTest(layer=lname, tq=tq.__name__):
                 sim = _sim(layer, tq)
@@ -1044,14 +1045,13 @@ class TestTermination(unittest.TestCase):
                 self.assertEqual([p.value for p in procs], list(range(40)))
                 self.assertTrue(all(p.finished() for p in procs))
                 self.assertEqual([f.value for f in futures], list(range(len(futures))))
-                self.assertEqual(cleanup.call_count, 20 + len(futures))  # those which returned are not cleaned up
+                cleanup.assert_not_called()
                 self.assertIs(buckets[0], buckets[1])  # 80 or 120 terminations, never rebuilt
 
     def test1b_termination_after_an_early_wake_from_a_shared_deadline(self):
         ''' Each worker leaves its lazily cancelled timeout in the shared deadline's bucket
-        when it terminates: none of the terminations edits that bucket. Workers that return
-        are not cleaned up at all; aborted ones are, and their own cancelled timeout is no
-        reason to rebuild the bucket. '''
+        when it terminates: none of the terminations edits that bucket. Neither workers
+        which return nor aborted ones search the queues. '''
         for how in ('return', 'abort'):
             for lname, layer, tq in _combos():
                 with self.subTest(how=how, layer=lname, tq=tq.__name__):
@@ -1090,8 +1090,7 @@ class TestTermination(unittest.TestCase):
                     sim.time_queue.delete_sub = drop
                     sim.run(10)
                     self.assertEqual([p.value for p in procs], list(range(n)))
-                    # a return is not cleaned up (also the driver's); an aborted worker is
-                    self.assertEqual(drop.call_count, 0 if how == 'return' else n)
+                    drop.assert_not_called()  # nor is the driver's return
                     lazy = [b for b in seen if b.__class__ is LazyBucket]
                     self.assertTrue(lazy)
                     self.assertTrue(all(b is lazy[0] for b in lazy))  # n terminations, never rebuilt
@@ -1112,7 +1111,7 @@ class TestTermination(unittest.TestCase):
                 sim.schedule_event(1, 'same time', P['p'])  # in now_queue when p fails
                 sim.schedule_event(3, 'later', P['p'])
                 sim.schedule_event(30, 'far', P['p'])
-                retval = sim.run()
+                retval = sim.run(1000)  # bounded: a purge which went missing must fail, not hang
                 self.assertEqual(retval[0], 1)
                 self.assertIsInstance(P['p'].exc, KeyError)
                 self.assertEqual(sim.time_queue.event_count(), 0)
@@ -1140,7 +1139,7 @@ class TestTermination(unittest.TestCase):
                 self.assertEqual(retval, (6, 6))
 
     def test4_future_finished_with_none(self):
-        ''' finished() is value based: a None result is not finished, later events still purged. '''
+        ''' A None result finishes the future; the deliveries after it are ignored. '''
         for tq in QUEUES:
             with self.subTest(tq=tq.__name__):
                 sim = _sim(PubSubLayer2, tq)
@@ -1159,10 +1158,12 @@ class TestTermination(unittest.TestCase):
                 sim.schedule_event(3, 'third', fut)
                 retval = sim.run()
                 self.assertEqual(log, [(1, True, None), (21, False, None), (41, False, None), (61, False, None)])
-                self.assertEqual(retval, (61, 7))
-                self.assertFalse(fut.finished())
+                self.assertEqual(retval, (61, 9))  # 'second' and 'third' delivered and ignored
+                self.assertTrue(fut.finished())
+                self.assertIsNone(fut.value)
 
-    def test5_abort_purges_pending_events(self):
+    def test5_abort_leaves_pending_events(self):
+        ''' The queues are not searched: the pending event is delivered later and ignored. '''
         for lname, layer, tq in _combos():
             with self.subTest(layer=lname, tq=tq.__name__):
                 sim = _sim(layer, tq)
@@ -1176,10 +1177,13 @@ class TestTermination(unittest.TestCase):
                 p = _spawn(sim, proc())
                 sim.run(1)
                 sim.schedule_event(5, 'pending', p)
+                _forbid_full_scans(sim.time_queue)
                 p.abort()
                 sim.run(2)
                 self.assertEqual(p.value, 'aborted')
-                self.assertEqual(sim.time_queue.event_count(), 0)
+                self.assertEqual(sim.time_queue.event_count(), 1)
+                self.assertEqual(sim.run()[0], 6)
+                self.assertEqual(p.value, 'aborted')
 
     def test6_finish_before_start_removes_the_start_event(self):
         for lname, layer, tq in _combos():
@@ -1203,7 +1207,7 @@ class TestTermination(unittest.TestCase):
                 self.assertFalse(p.started())
 
     def test7_killed_while_the_start_event_is_in_now_queue(self):
-        ''' As before, a start event already popped for dispatch is delivered, as a no-op. '''
+        ''' A start event already popped for dispatch is delivered, as a no-op. '''
         for lname, layer, tq in _combos():
             with self.subTest(layer=lname, tq=tq.__name__):
                 sim = _sim(layer, tq)
@@ -1222,7 +1226,7 @@ class TestTermination(unittest.TestCase):
                 _spawn(sim, killer())
                 for name in 'abc':
                     P[name] = _spawn(sim, p(name))
-                self.assertEqual(sim.run(), (1, 9) if lname == 'pubsub' else (1, 2))
+                self.assertEqual(sim.run(), (1, 9) if lname == 'pubsub' else (1, 5))
                 self.assertEqual(log, [])
 
     def test8_manually_kicked_process(self):
