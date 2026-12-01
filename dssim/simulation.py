@@ -245,22 +245,10 @@ class DSSimulation(DSComponentSingleton):  # basic schedule() for plain ISubscri
         except RuntimeError:
             # A raw coroutine which returned refuses every send() ("cannot reuse already
             # awaited coroutine"): an event left queued for it is dropped (see _returned()).
-            # Any other RuntimeError propagates, as any other exception does (below).
+            # Any other RuntimeError propagates, as any other exception does.
             if subscriber.__class__ is not CoroutineType or weakref.ref(subscriber) not in self._returned_coroutines:
-                if hasattr(subscriber.__class__, '_cleanup_on_finish'):
-                    subscriber._cleanup_on_finish = True
                 raise
             retval = None
-        except BaseException:
-            # A subscriber class declaring _cleanup_on_finish gets it set when an exception
-            # other than StopIteration or ValueError propagated out of its send(). No DSSim
-            # class declares it: DSSim's processes decide at termination from the state of
-            # their generator (see DSProcess.finish()). Mere attribute access - for DSSim's
-            # classes, generators and coroutines no Python function runs - so at the
-            # recursion limit the exception is not replaced by a RecursionError.
-            if hasattr(subscriber.__class__, '_cleanup_on_finish'):
-                subscriber._cleanup_on_finish = True
-            raise
         finally:
             self.pid = pid
         return retval
