@@ -175,7 +175,7 @@ class DSSimulation(DSComponentSingleton):  # basic schedule() for plain ISubscri
         self.names: dict = {}  # stores names of associated components
         if DSComponentSingleton.sim_singleton is None:
             DSComponentSingleton.sim_singleton = self  # The first sim environment will be the first initialized one
-        elif not single_instance:
+        elif single_instance:
             print('Warning, you are initializing another instance of the simulation.'
                   'This case is supported, but it is not a typical case and you may'
                   'want not intentionally to do so. To suppress this warning, call'
