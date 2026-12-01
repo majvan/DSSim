@@ -16,7 +16,7 @@ The file implements the DSQueue simulation component.
 '''
 from typing import Any, List, Iterator, Optional, Generator, TYPE_CHECKING, Callable, Dict
 from dssim.base import NumericType, TimeType, EventType, EventRetType, SignalMixin
-from dssim.pubsub.base import CondType, DSAbortException, AlwaysTrue, ICondition, CallableConditionMixin, TestObject, ITwoPhaseCondition
+from dssim.pubsub.base import CondType, AlwaysTrue, ICondition, CallableConditionMixin, TestObject, ITwoPhaseCondition
 from dssim.pubsub.cond import DSFilter
 from dssim.pubsub.components.base import DSStatefulComponent
 from dssim.pubsub.components.queue_probes import QueueProbeMixin
@@ -697,17 +697,11 @@ class DSQueue(QueueProbeMixin, DSStatefulComponent, SignalMixin):
 # In the following, self is in fact of type DSAgent, but PyLance makes troubles with variable types
 class QueueMixin:
     async def enter(self: Any, queue: DSQueue, timeout: TimeType = float('inf'), **policy_params: Any) -> EventType:
-        try:
-            retval = await queue.put(timeout, self, **policy_params)
-        except DSAbortException as exc:
-            self.scheduled_process.abort()
+        retval = await queue.put(timeout, self, **policy_params)
         return retval
 
     def genter(self: Any, queue: DSQueue, timeout: TimeType = float('inf'), **policy_params) -> Generator[EventType, EventType, EventType]:
-        try:
-            retval = yield from queue.gput(timeout, self, **policy_params)
-        except DSAbortException as exc:
-            self.scheduled_process.abort()
+        retval = yield from queue.gput(timeout, self, **policy_params)
         return retval
 
     def enter_nowait(self: Any, queue: DSQueue) -> Optional[EventType]:
@@ -718,17 +712,11 @@ class QueueMixin:
         queue.remove(self)
 
     async def pop(self: Any, queue: DSQueue, timeout: TimeType = float('inf'), **policy_params: Any) -> Optional[EventType]:
-        try:
-            retval = await queue.get(timeout, **policy_params)
-        except DSAbortException as exc:
-            self.scheduled_process.abort()
+        retval = await queue.get(timeout, **policy_params)
         return retval
 
     def gpop(self: Any, queue: DSQueue, timeout: TimeType = float('inf'), **policy_params: Any) -> Generator[EventType, EventType, EventType]:
-        try:
-            retval = yield from queue.gget(timeout, **policy_params)
-        except DSAbortException as exc:
-            self.scheduled_process.abort()
+        retval = yield from queue.gget(timeout, **policy_params)
         return retval
 
     def pop_nowait(self: Any, queue: DSQueue) -> EventType:

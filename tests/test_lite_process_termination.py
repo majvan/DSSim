@@ -748,8 +748,9 @@ class TestKillWhileWaitingOrRunning(unittest.TestCase):
 
 def _agent_process(sim, helper, catch):
     ''' The process of a DSLiteAgent which waits in `helper`: gwait(), wait(), gpop() of
-    an empty queue or genter() into a full one. On DSAbortException the helper aborts the
-    process again and re-raises; the process returns 'aborted' if `catch`. '''
+    an empty queue or genter() into a full one. The exception of abort() propagates out of
+    the helper, which does not abort the process again; the process returns 'aborted' if
+    `catch`. '''
     queue = sim.queue(capacity=1)
     if helper == 'genter':
         queue.put_nowait('full')  # genter() waits for a slot
@@ -825,10 +826,10 @@ class TestAbortWhileWaiting(unittest.TestCase):
                     finally:
                         schedulable.close()
 
-    def test2_caught_after_a_lite_agent_helper_aborted_again(self):
-        ''' A DSLiteAgent helper aborts the process again (it signals a second exception)
-        and re-raises; the process catches the exception and returns. No search: the
-        second exception and the event other code queued are delivered to the stand-in. '''
+    def test2_caught_through_a_lite_agent_helper(self):
+        ''' The exception propagates out of a DSLiteAgent helper, which signals no second
+        one; the process catches it and returns. No search: the event other code queued is
+        delivered to the stand-in. '''
         for helper in ('gwait', 'wait', 'gpop', 'genter'):
             for tq in QUEUES:
                 with self.subTest(helper=helper, tq=tq.__name__):
@@ -840,19 +841,19 @@ class TestAbortWhileWaiting(unittest.TestCase):
                         sim.schedule_event(5, 'pending', p)  # at 6
                         _forbid_cleanup(sim)
                         p.abort()
-                        # At 1 the exception (it returns) and the helper's one, 'pending' at 6.
-                        self.assertEqual(sim.run(100), (6, 4))
+                        # At 1 the exception (it returns), 'pending' at 6.
+                        self.assertEqual(sim.run(100), (6, 3))
                         self.assertEqual((p.value, p.exc, p.started(), p.finished()), ('aborted', None, True, True))
                         sim.signal('late', p)
-                        self.assertEqual(sim.run(200), (100, 5))  # 'late' at 100, to the stand-in
+                        self.assertEqual(sim.run(200), (100, 4))  # 'late' at 100, to the stand-in
                         self.assertEqual(p.value, 'aborted')
                     finally:
                         schedulable.close()
 
-    def test3_uncaught_after_a_lite_agent_helper_aborted_again(self):
-        ''' The exception propagates out of run(); the helper's second exception is the
-        next event. It finishes an ended generator with None without a search, while an
-        ended coroutine raises RuntimeError for it and for every later event. '''
+    def test3_uncaught_through_a_lite_agent_helper(self):
+        ''' The exception propagates out of run(), as from a bare process (test1): the helper
+        leaves no second exception queued. The next event finishes an ended generator with
+        None without a search, while an ended coroutine raises RuntimeError for it. '''
         for helper in ('gwait', 'wait'):
             for tq in QUEUES:
                 with self.subTest(helper=helper, tq=tq.__name__):
@@ -865,18 +866,17 @@ class TestAbortWhileWaiting(unittest.TestCase):
                         _forbid_cleanup(sim)
                         p.abort()
                         with self.assertRaises(DSAbortException):
-                            sim.run(100)  # the exception at 1; the helper's one stays queued
+                            sim.run(100)  # the exception at 1
                         self.assertFalse(p.finished())
                         if helper == 'gwait':
-                            # The helper's exception at 1 finishes it, 'pending' at 6 reaches the stand-in.
-                            self.assertEqual(sim.run(100), (6, 4))
+                            # 'pending' at 6 finishes it.
+                            self.assertEqual(sim.run(100), (6, 3))
                             self.assertEqual((p.value, p.exc, p.finished()), (None, None, True))
                         else:
-                            for t in (1, 6):
-                                with self.assertRaisesRegex(RuntimeError, 'cannot reuse already awaited coroutine'):
-                                    sim.run(100)
-                                self.assertEqual(sim.time, t)
-                                self.assertFalse(p.finished())
+                            with self.assertRaisesRegex(RuntimeError, 'cannot reuse already awaited coroutine'):
+                                sim.run(100)
+                            self.assertEqual(sim.time, 6)  # 'pending': nothing else was left for it at 1
+                            self.assertFalse(p.finished())
                     finally:
                         schedulable.close()
 

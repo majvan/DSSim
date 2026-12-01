@@ -16,7 +16,7 @@ The file implements the DSContainer simulation component.
 '''
 from typing import Any, List, Dict, Iterator, Optional, Generator, TYPE_CHECKING
 from dssim.base import TimeType, EventType, SignalMixin
-from dssim.pubsub.base import CondType, DSAbortException, AlwaysTrue
+from dssim.pubsub.base import CondType, AlwaysTrue
 from dssim.pubsub.components.base import DSStatefulComponent
 
 if TYPE_CHECKING:
@@ -327,17 +327,11 @@ class DSContainer(DSStatefulComponent, SignalMixin):
 # In the following, self is in fact of type DSAgent, but PyLance makes troubles with variable types
 class ContainerMixin:
     async def enter(self: Any, container: DSContainer, timeout: TimeType = float('inf'), **policy_params: Any) -> EventType:
-        try:
-            retval = await container.put(timeout, self, **policy_params)
-        except DSAbortException as exc:
-            self.scheduled_process.abort()
+        retval = await container.put(timeout, self, **policy_params)
         return retval
 
     def genter(self: Any, container: DSContainer, timeout: TimeType = float('inf'), **policy_params) -> Generator[EventType, EventType, EventType]:
-        try:
-            retval = yield from container.gput(timeout, self, **policy_params)
-        except DSAbortException as exc:
-            self.scheduled_process.abort()
+        retval = yield from container.gput(timeout, self, **policy_params)
         return retval
 
     def enter_nowait(self: Any, container: DSContainer) -> Optional[EventType]:
@@ -348,17 +342,11 @@ class ContainerMixin:
         container.remove(self)
 
     async def pop(self: Any, container: DSContainer, timeout: TimeType = float('inf'), **policy_params: Any) -> Optional[EventType]:
-        try:
-            retval = await container.get(timeout, **policy_params)
-        except DSAbortException as exc:
-            self.scheduled_process.abort()
+        retval = await container.get(timeout, **policy_params)
         return retval
 
     def gpop(self: Any, container: DSContainer, timeout: TimeType = float('inf'), **policy_params: Any) -> Generator[EventType, EventType, EventType]:
-        try:
-            retval = yield from container.gget(timeout, **policy_params)
-        except DSAbortException as exc:
-            self.scheduled_process.abort()
+        retval = yield from container.gget(timeout, **policy_params)
         return retval
 
     def pop_nowait(self: Any, container: DSContainer) -> EventType:

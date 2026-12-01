@@ -167,12 +167,14 @@ Key classes:
 | `asyncio.Task` | `Task(coroutine, sim=sim)` |
 | `asyncio.TimeoutError` | `Timeout` context (wraps `DSTimeoutContext`) |
 | `asyncio.CancelledError` | `CancelledError` (subclass of `DSAbortException`) |
-| `asyncio.Future` | `DSFuture` |
-| `asyncio.gather(...)` | `DSCircuit` AND of futures |
+| `asyncio.Future` | `Future` (a `DSFuture`), made by `sim.create_future()` |
+| `asyncio.gather(...)` | `gather(...)`: the awaiter waits for the finish signals of the tasks and futures; a coroutine runs as a `Task` |
 | `loop.run_until_complete(coro)` | `sim.run_until_complete(coro)` |
 | `loop.run_forever()` | `sim.run_forever()` |
 
 The `DSAsyncSimulation` also supports `create_task`, `create_future`, and `asynccontextmanager` utilities for porting asyncio code.
+
+Cancelling follows asyncio, with the differences below. `future.cancel(msg)` fails the future with `CancelledError(msg)`: `cancelled()` is `True`, `result()` and `exception()` raise the error, each done callback runs once, and every coroutine awaiting the future gets the error raised at its `await` (`abort()` of a native `DSFuture`, by contrast, finishes it with the exception as its value). `task.cancel(msg)` raises `CancelledError(msg)` inside the task's coroutine during the `cancel()` call, where asyncio raises it at the next loop iteration: a task which lets it propagate ends cancelled, and one which catches it and returns ends with its return value. Unlike asyncio, it leaves the future the task awaits pending, and the tasks and futures of a `gather()` the task awaits running. `gather()` counts a cancelled task or future as one which raised `CancelledError`, as asyncio does: the first exception of its awaitables is raised to the awaiter as soon as it happens, while the others run on, or with `return_exceptions=True` the exceptions are returned in the list. An exception which a coroutine lets propagate - also a `CancelledError` from an awaited future or from `gather()` - reaches the caller of `sim.run()` and leaves the task unfinished, as any exception other than a `ValueError` which propagates out of a process (a `ValueError` fails the task as it propagates; see [Chapter 5](05-processes.md)), and the waiters and done callbacks of the failed future which were not notified yet are skipped; asyncio would end the task with the exception (cancelled, for a `CancelledError`), which an `await` or a `gather()` of the task then gets. The shim's `CancelledError` is an `Exception` (a `DSAbortException`), while asyncio's derives directly from `BaseException`, so `except Exception` catches the shim's. When nothing is left to run before its future is done, `sim.run_until_complete()` raises `RuntimeError('Event loop stopped before Future completed.')`, which asyncio raises when its loop is stopped first; with nothing left to run, asyncio's loop would wait for ever instead (`sim.time` is then infinite, as after `sim.run()`).
 
 ---
 

@@ -117,7 +117,7 @@ sim.run(10)
 
 ### 7.3.1 Component helpers
 
-Inside a process, prefer the agent helpers over calling the component directly: they emit timeline events and propagate `DSAbortException` so the agent's scheduled process is aborted cleanly. They mirror the component API one-to-one (see [Chapter 6, §6.5](06-components.md#65-dsagent-queue-and-resource-helpers)).
+Inside the agent's process, prefer the agent helpers over calling the component directly: they emit timeline events. The exception of `abort()` which ends a helper's wait propagates out of it as out of the wrapped call (a container helper first emits its `enter_abort` / `genter_abort` / `pop_abort` / `gpop_abort` action); uncaught, it fails the process once, with that exception (state `failed`), and `process` may catch it and carry on. The helpers mirror the component API one-to-one (see [Chapter 6, §6.5](06-components.md#65-dsagent-queue-and-resource-helpers)).
 
 ```python
 class Customer(DSAgent):
@@ -152,6 +152,8 @@ flowchart LR
 | `running` | process body starts | `process_start` |
 | `finished` | process returns normally | `process_finish` |
 | `failed` | process raises | `process_fail` |
+
+An agent whose process is terminated with `finish()` or `fail()` while its generator runs - e.g. it finishes its own process from `process()`, also as it handles an `abort()` - keeps the state `finished` or `failed` as the generator runs on: the return of the generator, a `ValueError` raised out of it, its own later `finish()` / `fail()` and an exception which propagates out of it to `abort()`, which drops it, are ignored (see [Events still queued at termination](05-processes.md#events-still-queued-at-termination) and [Aborting a Process](05-processes.md#57-aborting-a-process)); `finish()` and `fail()` called by other code still set the state.
 
 Each transition fires an event of `change_type='state'` on `tx_changed`. The `process` verbs and component helpers in between fire events of `change_type='action'` (`reason` is `hold`, `enter`, `get`, `leave`, …).
 

@@ -372,7 +372,7 @@ async def critical_section():
 
 ## 6.5 DSAgent Queue and Resource Helpers
 
-When using `DSAgent`, queue and resource operations are available as agent methods. These do the same thing as calling the component methods directly, but also handle `DSAbortException` propagation:
+When using `DSAgent`, queue and resource operations are available as agent methods. These do the same thing as calling the component methods directly, but also emit timeline events on the agent's `tx_changed`; a `DSAbortException` propagates out of them as out of the component call (see [Chapter 7, §7.3.1](07-agents.md#731-component-helpers)):
 
 ```python
 class Worker(DSAgent):
@@ -464,6 +464,8 @@ APIs are identical to `DSQueue` and `DSResource` (`gput`, `gget`, `put_nowait`, 
 - A preemption on `DSLitePriorityResource` raises `DSLiteResourcePreempted` (`from dssim.lite import DSLiteResourcePreempted`), not `DSResourcePreempted`. It has the same attributes (`resource`, `by`, `owner`, `priority`, `amount`), but `except DSResourcePreempted` does not catch it.
 - Lower dispatch overhead in benchmarks (typically 2–5× faster in contended scenarios).
 
+As with `DSQueue` and `DSResource`, a blocked get or put whose wait an exception ends (`abort()`, the exception of a timeout context, a preemption) is withdrawn: the item, unit or slot which is available or becomes available later goes to the next waiter, and the item of a withdrawn put is not put into the queue. A get or put of a lite resource whose `timeout` passes returns 0 and is withdrawn the same way.
+
 Use `DSLiteQueue` when you do not need monitoring endpoints, conditional gets, or custom notifier policies.
 
 ---
@@ -471,7 +473,7 @@ Use `DSLiteQueue` when you do not need monitoring endpoints, conditional gets, o
 ## 6.8 Key Takeaways
 
 - `DSQueue` holds ordered objects; `DSContainer` holds counted objects; `DSResource` holds numeric amount.
-- All blocking operations accept a `timeout` and return `None` on expiry.
+- The blocking gets and puts of `DSQueue`, `DSContainer` and `DSResource` accept a `timeout`: on expiry those of a queue or a container return `None`, those of a resource `0`, as those of a lite resource do (`DSLiteQueue` takes no timeout).
 - `DSQueue` supports FIFO, LIFO, and priority ordering via the `policy` parameter.
 - Publisher endpoints (`tx_nempty`, `tx_nfull`, `tx_changed`) can be subscribed to for monitoring without interfering with blocking semantics.
 - `NotifierRoundRobin` on the `nempty_ep` distributes wake-ups fairly across multiple waiters.

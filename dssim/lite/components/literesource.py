@@ -87,6 +87,9 @@ class DSLiteResource(DSComponent, ISubscriber):
     * ``get`` consumes amount from the pool.
     * ``put`` adds amount to the pool.
     * blocked getters/putters are resumed directly via sim.send_object().
+    * an exception which ends the wait of a blocked getter/putter (e.g. abort(),
+      the exception of a timeout context, a preemption) withdraws it, as its
+      timeout does, but without waking it: no amount is handed over to it later.
     '''
 
     def __init__(self, amount: NumericType = 0, capacity: NumericType = float('inf'),
@@ -177,11 +180,24 @@ class DSLiteResource(DSComponent, ISubscriber):
         waiter = event.waiter
         if waiter.done:
             return
-        waiter.done = True
-        removed = self._remove_getter(waiter)
-        if not removed:
-            self._remove_putter(waiter)
+        self._unregister(waiter)
         self.sim.send_object(waiter.subscriber, 0)
+
+    def _unregister(self, waiter: _Waiter) -> None:
+        '''Withdraw `waiter` when its timeout or an exception ends its wait: a dispatch
+        would serve it (take or add its amount) for a process which no longer waits, and
+        after an exception, its timeout would wake that process (_handle_timeout() wakes it
+        with 0 after withdrawing it). It is removed, not only marked done: at the head of
+        its queue, a done waiter which asks for more than is available still holds up those
+        behind it. Withdrawn from the head, it requests a dispatch, as what is available may
+        serve those behind it now. O(waiters), only on these paths.'''
+        if waiter.done:
+            return
+        waiter.done = True
+        if self._peek_getter() is waiter or self._peek_putter() is waiter:
+            self._request_dispatch()
+        if not self._remove_getter(waiter):
+            self._remove_putter(waiter)
 
     # ------------------------------------------------------------------
     # ISubscriber
@@ -232,7 +248,11 @@ class DSLiteResource(DSComponent, ISubscriber):
         self._enqueue_putter(waiter)
         if timeout != float('inf'):
             self.sim.schedule_event(timeout, _WaitTimeout(waiter), self)
-        event = yield from self.sim.gwait()
+        try:
+            event = yield from self.sim.gwait()
+        except BaseException:
+            self._unregister(waiter)
+            raise
         return 0 if event is None else event
 
     def gget(self, timeout: TimeType = float('inf'), **policy_params: Any) -> Generator[EventType, EventType, NumericType]:
@@ -246,7 +266,11 @@ class DSLiteResource(DSComponent, ISubscriber):
         self._enqueue_getter(waiter, **policy_params)
         if timeout != float('inf'):
             self.sim.schedule_event(timeout, _WaitTimeout(waiter), self)
-        event = yield from self.sim.gwait()
+        try:
+            event = yield from self.sim.gwait()
+        except BaseException:
+            self._unregister(waiter)
+            raise
         return 0 if event is None else event
 
     # ------------------------------------------------------------------
@@ -264,7 +288,11 @@ class DSLiteResource(DSComponent, ISubscriber):
         self._enqueue_putter(waiter)
         if timeout != float('inf'):
             self.sim.schedule_event(timeout, _WaitTimeout(waiter), self)
-        event = await self.sim.wait()
+        try:
+            event = await self.sim.wait()
+        except BaseException:
+            self._unregister(waiter)
+            raise
         return 0 if event is None else event
 
     async def get(self, timeout: TimeType = float('inf'), **policy_params: Any) -> NumericType:
@@ -278,7 +306,11 @@ class DSLiteResource(DSComponent, ISubscriber):
         self._enqueue_getter(waiter, **policy_params)
         if timeout != float('inf'):
             self.sim.schedule_event(timeout, _WaitTimeout(waiter), self)
-        event = await self.sim.wait()
+        try:
+            event = await self.sim.wait()
+        except BaseException:
+            self._unregister(waiter)
+            raise
         return 0 if event is None else event
 
 
@@ -340,6 +372,22 @@ class DSLiteUnitResource(DSLiteResource):
             except ValueError:
                 pass
         self.sim.send_object(subscriber, 0)
+
+    def _unregister_unit(self, subscriber: ISubscriber, token: int, is_getter: bool) -> None:
+        '''Withdraw the wait of `subscriber` registered with `token` when an exception ends
+        it (see DSLiteResource._unregister()): as _handle_unit_timeout() does, without
+        waking it.'''
+        if is_getter:
+            tokens, waiters = self._getter_tokens, self._getters
+        else:
+            tokens, waiters = self._putter_tokens, self._putters
+        if tokens.get(subscriber) != token:
+            return
+        del tokens[subscriber]
+        try:
+            waiters.remove(subscriber)
+        except ValueError:
+            pass
 
     def send(self, event: EventType) -> EventRetType:
         if event is _DISPATCH:
@@ -404,7 +452,11 @@ class DSLiteUnitResource(DSLiteResource):
         token = self._enqueue_putter_pid(subscriber)
         if timeout != float('inf'):
             self.sim.schedule_event(timeout, _UnitWaitTimeout(subscriber, token, is_getter=False), self)
-        event = yield from self.sim.gwait()
+        try:
+            event = yield from self.sim.gwait()
+        except BaseException:
+            self._unregister_unit(subscriber, token, False)
+            raise
         return 0 if event is None else event
 
     def gget(self, timeout: TimeType = float('inf'), **policy_params: Any) -> Generator[EventType, EventType, NumericType]:
@@ -415,7 +467,11 @@ class DSLiteUnitResource(DSLiteResource):
         token = self._enqueue_getter_pid(subscriber)
         if timeout != float('inf'):
             self.sim.schedule_event(timeout, _UnitWaitTimeout(subscriber, token, is_getter=True), self)
-        event = yield from self.sim.gwait()
+        try:
+            event = yield from self.sim.gwait()
+        except BaseException:
+            self._unregister_unit(subscriber, token, True)
+            raise
         return 0 if event is None else event
 
     def gput_n(self, timeout: TimeType = float('inf'), amount: NumericType = 1, **policy_params: Any) -> Generator[EventType, EventType, NumericType]:
@@ -434,7 +490,11 @@ class DSLiteUnitResource(DSLiteResource):
         token = self._enqueue_putter_pid(subscriber)
         if timeout != float('inf'):
             self.sim.schedule_event(timeout, _UnitWaitTimeout(subscriber, token, is_getter=False), self)
-        event = await self.sim.wait()
+        try:
+            event = await self.sim.wait()
+        except BaseException:
+            self._unregister_unit(subscriber, token, False)
+            raise
         return 0 if event is None else event
 
     async def get(self, timeout: TimeType = float('inf'), **policy_params: Any) -> NumericType:
@@ -445,7 +505,11 @@ class DSLiteUnitResource(DSLiteResource):
         token = self._enqueue_getter_pid(subscriber)
         if timeout != float('inf'):
             self.sim.schedule_event(timeout, _UnitWaitTimeout(subscriber, token, is_getter=True), self)
-        event = await self.sim.wait()
+        try:
+            event = await self.sim.wait()
+        except BaseException:
+            self._unregister_unit(subscriber, token, True)
+            raise
         return 0 if event is None else event
 
     async def put_n(self, timeout: TimeType = float('inf'), amount: NumericType = 1, **policy_params: Any) -> NumericType:
@@ -625,7 +689,11 @@ class DSLitePriorityResource(DSLiteResource):
         self._enqueue_getter(waiter, priority=priority)
         if timeout != float('inf'):
             self.sim.schedule_event(timeout, _WaitTimeout(waiter), self)
-        event = yield from self.sim.gwait()
+        try:
+            event = yield from self.sim.gwait()
+        except BaseException:
+            self._unregister(waiter)
+            raise
         got = 0 if event is None else event
         if got > 0:
             self._remember_acquire(owner, got, priority)
@@ -648,7 +716,11 @@ class DSLitePriorityResource(DSLiteResource):
         self._enqueue_getter(waiter, priority=priority)
         if timeout != float('inf'):
             self.sim.schedule_event(timeout, _WaitTimeout(waiter), self)
-        event = await self.sim.wait()
+        try:
+            event = await self.sim.wait()
+        except BaseException:
+            self._unregister(waiter)
+            raise
         got = 0 if event is None else event
         if got > 0:
             self._remember_acquire(owner, got, priority)

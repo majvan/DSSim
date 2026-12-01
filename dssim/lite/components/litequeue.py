@@ -45,9 +45,21 @@ waiting, schedule another ``_PUT_READY`` to self.
 Getters and putters never wait simultaneously (for capacity > 0):
 putters block only when the buffer is full; getters block only when it is
 empty.
+
+Waits ended by an exception
+---------------------------
+:meth:`gget` and :meth:`gput` register the caller (a putter with its item)
+before they wait, and :meth:`send` takes the first registration off before it
+wakes that caller.  An exception which ends the wait instead — ``abort()``, the
+exception of a timeout context or another exception sent to the caller, or its
+generator being closed — withdraws exactly that registration on its way out
+(O(waiters), only on that path): no item is handed to, nor put for, a caller
+which no longer waits.
 '''
 from __future__ import annotations
 from collections import deque
+from itertools import repeat
+from operator import indexOf, is_
 from typing import Any, Iterator, Optional, Generator, TYPE_CHECKING
 
 from dssim.base import NumericType, EventType, EventRetType, ISubscriber, DSComponent
@@ -62,6 +74,23 @@ if TYPE_CHECKING:
 # ---------------------------------------------------------------------------
 _GET_READY = object()   # "at least one item is available for a waiting getter"
 _PUT_READY = object()   # "at least one slot is available for a waiting putter"
+
+
+def _unregister(waiters: deque, entry: Any) -> None:
+    '''Withdraw `entry`, the registration which gget() / gput() added to `waiters`,
+    when an exception ends its wait.
+
+    Found by identity, at C speed: deque.remove() would compare the (putter, item)
+    pairs with ==, which compares their items when the putters are the same (and can
+    raise, e.g. for numpy arrays).  From the right, as the registration of a wait is
+    its caller's latest: a getter registers the caller itself, and an earlier get of
+    the same caller which an event other than the item woke is still registered.
+    '''
+    try:
+        i = indexOf(map(is_, reversed(waiters), repeat(entry)), True)
+    except ValueError:
+        return  # taken off already
+    del waiters[-1 - i]
 
 
 class DSLiteQueue(DSComponent, ISubscriber):
@@ -172,6 +201,8 @@ class DSLiteQueue(DSComponent, ISubscriber):
         When space is available the function returns without yielding —
         ``yield from q.gput(item)`` never suspends the caller.
         When the buffer is full, the caller suspends until a slot opens.
+        An exception which ends that wait (e.g. ``abort()``) withdraws the
+        put: *item* is not put into the queue later.
 
         Returns *item* in both cases.
         '''
@@ -182,9 +213,15 @@ class DSLiteQueue(DSComponent, ISubscriber):
                 self.sim.signal(_GET_READY, self)
             return item
         # Buffer full — register as a waiter and suspend.
-        caller = self.sim.pid
-        self._putters.append((caller, item))
-        yield from self.sim.gwait()
+        entry = (self.sim.pid, item)
+        self._putters.append(entry)
+        try:
+            yield from self.sim.gwait()
+        except BaseException:
+            # An exception ended the wait: withdraw the put, or send(_PUT_READY) would
+            # put *item* later, for a caller which no longer waits.
+            _unregister(self._putters, entry)
+            raise
         # send(_PUT_READY) already enqueued *item* before waking us.
         return item
 
@@ -195,6 +232,8 @@ class DSLiteQueue(DSComponent, ISubscriber):
         ``yield from q.gget()`` never suspends the caller.
         When the buffer is empty, the caller suspends until an item arrives.
         The item is delivered as the event value sent to the caller.
+        An exception which ends that wait (e.g. ``abort()``) withdraws the
+        get: the next item goes to the next waiting getter.
 
         Returns the item.
         '''
@@ -207,7 +246,13 @@ class DSLiteQueue(DSComponent, ISubscriber):
         # Buffer empty — register as a waiter and suspend.
         caller = self.sim.pid
         self._getters.append(caller)
-        item = yield from self.sim.gwait()
+        try:
+            item = yield from self.sim.gwait()
+        except BaseException:
+            # An exception ended the wait: withdraw the get, or send(_GET_READY) would
+            # hand the next item to a caller which no longer waits.
+            _unregister(self._getters, caller)
+            raise
         # send(_GET_READY) delivered the item directly as the wakeup event.
         return item
 

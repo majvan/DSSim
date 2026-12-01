@@ -68,8 +68,8 @@ class DSFuture(DSCondSub, SignalMixin, IFuture):
                 self.send(exc)
             else:
                 self.sim.send_object(self, exc)
-        except StopIteration as e:
-            self.finish(e)
+        except StopIteration as e:  # a direct send() returned (sim.send_object() handles its own)
+            self.finish(e.value)
         except Exception as e:
             self.fail(e)
 

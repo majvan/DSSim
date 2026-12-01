@@ -25,7 +25,6 @@ import inspect
 from functools import wraps
 
 from dssim.base import DSComponent, EventType, EventRetType, TimeType, NumericType
-from dssim.pubsub.base import DSAbortException
 from dssim.lite.process import DSLiteProcess
 from dssim.lite.components.litequeue import DSLiteQueue
 from dssim.lite.components.literesource import DSLiteResource, DSLitePriorityResource
@@ -60,22 +59,14 @@ class AgentLiteQueueMixin:
 
     def genter(self: Any, queue: DSLiteQueue, item: Any = None) -> Generator[EventType, EventType, Any]:
         item = self if item is None else item
-        try:
-            retval = yield from queue.gput(item)
-        except DSAbortException:
-            self._scheduled_process.abort()
-            raise
+        retval = yield from queue.gput(item)
         return retval
 
     def pop_nowait(self: Any, queue: DSLiteQueue) -> Optional[Any]:
         return queue.get_nowait()
 
     def gpop(self: Any, queue: DSLiteQueue) -> Generator[EventType, EventType, Any]:
-        try:
-            retval = yield from queue.gget()
-        except DSAbortException:
-            self._scheduled_process.abort()
-            raise
+        retval = yield from queue.gget()
         return retval
 
 
@@ -154,18 +145,10 @@ class DSLiteAgent(DSComponent, AgentLiteQueueMixin, AgentLiteResourceMixin):
         self._scheduled_process.signal(event)
 
     async def wait(self, timeout: TimeType = float('inf')) -> EventRetType:
-        try:
-            return await self.sim.wait(timeout)
-        except DSAbortException:
-            self._scheduled_process.abort()
-            raise
+        return await self.sim.wait(timeout)
 
     def gwait(self, timeout: TimeType = float('inf')) -> Generator[EventType, EventType, EventRetType]:
-        try:
-            retval = yield from self.sim.gwait(timeout)
-        except DSAbortException:
-            self._scheduled_process.abort()
-            raise
+        retval = yield from self.sim.gwait(timeout)
         return retval
 
 

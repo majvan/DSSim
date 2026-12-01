@@ -16,7 +16,7 @@ The light asyncio api implementation for dssim.
 '''
 import inspect
 from dssim import DSSimulation, DSAbortException
-from dssim import DSSchedulable, DSFuture, DSProcess, DSCallback
+from dssim import DSFuture, DSProcess, DSCallback
 from dssim.pubsub import DSPub
 # other imports
 from dssim.pubsub.process import DSTimeoutContext
@@ -27,6 +27,8 @@ from contextlib import asynccontextmanager
 class CancelledError(DSAbortException):
     def __init__(self, msg=None):
         super().__init__(None, msg=msg)
+        if msg is not None:
+            self.args = (msg,)  # as asyncio's CancelledError(msg): str() is the message
 
 
 class InvalidStateError(Exception):
@@ -52,6 +54,10 @@ class DSAsyncSimulation(DSSimulation):
         # However, other components may use the process as an event for inter-process communication
         while not future.finished():
             retval = self.run(future=future)
+            # run() returns at an event equal to the future or, when no event is left before
+            # the infinite time, sets the time to it: then nothing can run any more
+            if self.time == float('inf') and not future.finished():
+                raise RuntimeError('Event loop stopped before Future completed.')
         return future.result()
 
     def stop(self):
@@ -67,11 +73,11 @@ class DSAsyncSimulation(DSSimulation):
         return False
     
     def call_later(self, delay, callback, *args, context=None):
-        cb = DSSchedulable(DSCallback(callback(*args), sim=self))
-        self.schedule(delay, cb)
+        cb = DSCallback(lambda event: callback(*args), sim=self)
+        self.schedule(max(0, delay), cb)
     
     def call_at(self, time, callback, *args, context=None):
-        cb = DSSchedulable(DSCallback(callback(*args), sim=self))
+        cb = DSCallback(lambda event: callback(*args), sim=self)
         self.schedule(max(0, time - self.time), cb)
 
     def create_task(self, coro):
@@ -106,9 +112,20 @@ class FutureAsyncMixin:
             raise ValueError(f'Callback {callback} shall be a DSCallback or a callable')
 
     def remove_done_callback(self, callback):
-        if isinstance(callback, function):
-            callback = DSCallback(callback, sim=self)
-        self._finish_tx.remove_subscriber(callback)
+        ''' Remove every registration of callback by add_done_callback() - compared with
+        ==, as asyncio does - and return how many were removed. A done future removes
+        none and returns 0, as asyncio's: its callbacks are due already. '''
+        if self.finished():
+            return 0
+        phase = DSPub.Phase.PRE  # where add_done_callback() subscribes
+        removed = 0
+        for subscriber, refs in self._finish_tx.subs[phase]:
+            wrapped = isinstance(subscriber, DSCallback) and subscriber.forward_method == callback
+            if subscriber is callback or wrapped:
+                for _ in range(refs):
+                    self._finish_tx.remove_subscriber(subscriber, phase)
+                removed += refs
+        return removed
 
     def cancel(self, msg=None):
         if self.finished():
@@ -139,6 +156,16 @@ class Future(DSFuture, FutureAsyncMixin):
             raise InvalidStateError()
         self.fail(exc)
 
+    def cancel(self, msg=None):
+        ''' Cancel the future as asyncio does: fail it with CancelledError, which result(),
+        exception() and every await raise. The cancel() of the mixin, which a Task keeps,
+        calls abort(): a Task gets the CancelledError raised inside its coroutine, but
+        a DSFuture would finish with it as its value. '''
+        if self.finished():
+            return False
+        self.fail(CancelledError(msg))
+        return True
+
     def __await__(self):
         yield from super().__await__()
         return self.value
@@ -146,6 +173,16 @@ class Future(DSFuture, FutureAsyncMixin):
 
 class Task(DSProcess, FutureAsyncMixin):
     ''' Following is an implementation of asyncio Task'''
+
+    def __await__(self):
+        ''' Return the result of the coroutine, as await of a Future does (DSFuture.__await__
+        returns the task, which woke the awaiter, or None when the task was done). Its wait
+        is inlined: a yield from DSFuture.__await__() costs a generator on every await. '''
+        if not self.finished():
+            yield from self.sim.gwait(cond=self)
+        if self.exc is not None:
+            raise self.exc
+        return self.value
 
     def get_coro(self):
         return self.scheduled_generator
@@ -189,11 +226,31 @@ def get_event_loop():
 
 
 async def gather(*coros_or_futures, return_exceptions=False):
+    ''' Await the tasks and futures given - also a DSProcess or a DSFuture, but not a filter
+    or a circuit - and the coroutines, each run as a Task (ensure_future()), and return
+    their results in the order given, as asyncio.gather() does. With return_exceptions=False
+    the first exception - a cancelled task or future raises its CancelledError - is raised
+    as soon as it happens, and the others are not cancelled. With True, the exceptions are
+    results in the list. '''
     loop = get_running_loop()
-    filters = [DSFilter(c, sim=loop) for c in coros_or_futures]
-    f = DSCircuit(all, filters, sim=loop)
-    retval = await f.wait()
-    return [retval[f] for f in filters]  # values have to be sorted by input order
+    futures = [ensure_future(c, loop=loop) for c in coros_or_futures]
+    if not return_exceptions:
+        for future in futures:  # those done already, in the order given
+            if future.finished() and future.exc is not None:
+                raise future.exc
+    # A future or process signals its finish endpoint with itself: the identity tells which
+    pending = {id(future): future for future in futures if not future.finished()}
+    with loop.observe_pre(*pending.values()):
+        while pending:
+            event = await loop.wait(cond=lambda e: id(e) in pending)
+            # Not found for a None event (a timeout left queued by an earlier wait), which
+            # passes the conditions of any process
+            future = pending.pop(id(event), None)
+            if future is not None and future.exc is not None and not return_exceptions:
+                raise future.exc
+    if return_exceptions:
+        return [future.value if future.exc is None else future.exc for future in futures]
+    return [future.value for future in futures]
 
 async def sleep(delay, result=None):
     loop = get_running_loop()

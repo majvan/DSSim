@@ -22,23 +22,27 @@ await (e.g. called by another process): the waits and sim.timeout() contexts it
 waits in did not remove what they queued, and it is not resumed to do it. No other
 termination searches them: a later one, one before the start (its start-up entry
 goes from its time slot) and one while the generator runs - the process terminates
-itself, a process it called synchronously terminates it, or a DSAgent helper aborts
-its own process again. A process terminated while its generator runs is not
-purged: once it waits again it is never resumed, and what its waits and
-sim.timeout() contexts queued stays queued, to be delivered later and ignored.
-Processes which return or raise, also after abort(), are covered by
-test_return_without_cleanup.py.
+itself, or a process it called synchronously terminates it. A process terminated
+while its generator runs is not purged: once it waits again it is never resumed,
+and what its waits and sim.timeout() contexts queued stays queued, to be delivered
+later and ignored. The value or exception of that termination stays as the
+generator runs on: what it yields is put back after the delivery in which it ran,
+and a finish() or fail() made while it runs on - its return, a ValueError raised
+out of it, a call of its own - is ignored. abort() does not fail it either with an
+exception which propagates out of it after the termination: abort() drops it. A
+process which abort() finds waiting is failed once with what propagates out of its
+generator, and abort() of a finished process delivers nothing. Processes which
+return or raise, also after abort(), are covered by test_return_without_cleanup.py.
 '''
-import contextlib
-import io
 import types
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
-from dssim import DSAgent, DSSimulation, PubSubLayer2, TQBinTree, TQBisect, DSAbortException, DSTimeoutContextError
+from dssim import DSAgent, DSCallback, DSFilter, DSPub, DSSimulation, PubSubLayer2, TQBinTree, TQBisect, DSAbortException, DSTimeoutContextError
 from dssim.base import ISubscriber, is_closed, is_created, is_suspended
 from dssim.pubsub.base import StackedCond
-from dssim.pubsub.process import _StartProcess
+from dssim.pubsub.parity.asyncio import DSAsyncSimulation
+from dssim.pubsub.process import DSProcess, _StartProcess
 
 QUEUES = (TQBinTree, TQBisect)
 STYLES = ('generator', 'coroutine')
@@ -81,6 +85,15 @@ def _kill(p, how, tag):
         p.finish(tag)
     else:
         p.fail(KeyError(tag))
+
+
+def _finish_signals(sim, p):
+    ''' [(time, value, exc)] which a subscriber of p's finish endpoint reads each time the
+    endpoint is signaled. '''
+    got = []
+    ep, = p.get_eps()
+    ep.add_subscriber(DSCallback(lambda e: got.append((sim.time, p.value, p.exc)), sim=sim), DSPub.Phase.PRE)
+    return got
 
 
 class _Sink(ISubscriber):
@@ -312,9 +325,9 @@ class TestRunningKill(_Base):
         ''' finish() / fail() while the generator runs - two frames down, inside a
         sim.timeout() context - does not search the queues, whether the process terminates
         itself or a process it called terminates it. The generator runs on: leaving the
-        context removes the context's exception entry, and its return finishes the process
-        again, with the return value. The event other code queued for the process is
-        delivered later and ignored. '''
+        context removes the context's exception entry, and its return changes the process
+        no more. The event other code queued for the process is delivered later and
+        ignored. '''
         for style in STYLES:
             for how in KILLS:
                 for via in ('itself', 'sim.pid', 'a process it called'):
@@ -358,9 +371,9 @@ class TestRunningKill(_Base):
                                 # killed: 'pending' (30) and the context's exception (50) are queued;
                                 # left: the context removed its exception entry
                                 self.assertEqual(log, [('killed', 1, True, 2), ('left', 1, 1)])
-                                self.assertEqual(p.value, 'returned')
+                                self.assertWritten(p, how, 'killed')  # not the return value
                                 if how == 'fail':
-                                    self.assertWritten(p, how, 'killed')
+                                    self.assertIs(p.value, True)  # yielded by its wait, before the kill
                                 kept = (p.value, p.exc)
                                 self.assertEqual(sim.run(1000)[0], 30)  # 'pending', delivered and ignored
                                 self.assertEqual((p.value, p.exc), kept)
@@ -411,8 +424,7 @@ class TestRunningKill(_Base):
                                 sim.run(3)
                                 self.assertEqual(log, [('killed', 2)])
                                 self.assertTrue(p.finished())
-                                if how == 'fail':
-                                    self.assertWritten(p, how, 'killed')
+                                self.assertWritten(p, how, 'killed')  # not what its second wait yielded
                                 times, events = zip(*_queued_for(sim, p))
                                 self.assertEqual(times, (7, 30, 50))  # the wait's timeout, 'pending', the context's exception
                                 self.assertEqual(events[:2], (None, 'pending'))
@@ -428,10 +440,10 @@ class TestRunningKill(_Base):
                                     schedulable.close()
 
     def test3_agent_aborted_in_its_helpers(self):
-        ''' A DSAgent aborted while it waits in one of its helpers: the helper catches the
-        exception and aborts its own process again, which fails it while its generator
-        runs. None of the terminations searches the queues; the agent ends in state
-        'failed' and ignores the event left queued for it. '''
+        ''' A DSAgent aborted while it waits in one of its helpers: the exception propagates
+        out of the helper, which does not abort the process again, and the process fails
+        once its generator ended. The termination does not search the queues; the agent
+        ends in state 'failed' and ignores the event left queued for it. '''
         def generator_helpers(agent, helper, full, empty):
             if helper == 'hold':
                 yield from agent.hold(10)
@@ -480,8 +492,7 @@ class TestRunningKill(_Base):
                         self.assertEqual(agent.state, 'running')
                         sim.schedule_event(5, 'pending', p)  # due at 6
                         cleanup = _count_cleanups(sim)
-                        with contextlib.redirect_stdout(io.StringIO()):  # the re-abort may report a cyclic signal
-                            p.abort()
+                        p.abort()
                         cleanup.assert_not_called()
                         self.assertEqual(agent.state, 'failed')
                         self.assertTrue(p.finished())
@@ -536,6 +547,633 @@ class TestRunningKill(_Base):
                             self.assertTrue(p.finished())
                         finally:
                             schedulable.close()
+
+    @staticmethod
+    def _kept(how):
+        ''' (value, exc args) of a process killed by _kill(p, how, 'killed') after its wait
+        yielded 'before'. '''
+        return ('killed', None) if how == 'finish' else ('before', ('killed',))
+
+    def assertKept(self, p, expected):
+        value, exc_args = expected
+        self.assertEqual(p.value, value)
+        if exc_args is None:
+            self.assertIsNone(p.exc)
+        else:
+            self.assertIsInstance(p.exc, KeyError)
+            self.assertEqual(p.exc.args, exc_args)
+
+    def test5_the_kill_stays_as_the_generator_runs_on(self):
+        ''' The value or exception of a kill while the generator runs stays as it runs on,
+        whether it waits again or returns: what it yields is put back before the next event
+        is handled, and its return finishes the process no more. The finish endpoint is
+        signaled once. A process due at the same time behind it reads the value of the kill,
+        and so do the processes which wait for it (gwait(cond=p) / await p) and a DSFilter on
+        it, which the signal wakes; on a fail() the waiters get the exception and the filter
+        does not fire. '''
+        for style in STYLES:
+            for how in KILLS:
+                for via in ('itself', 'sim.pid', 'a process it called'):
+                    for after in ('waits again', 'returns'):
+                        for tq in QUEUES:
+                            with self.subTest(style=style, how=how, via=via, after=after, tq=tq.__name__):
+                                sim = _sim(tq)
+                                log, P, made = {}, {}, []  # made: the generators / coroutines to close
+                                kill = self._killer(sim, P, how, via, made)
+
+                                def g():
+                                    yield from sim.gwait(1, val='before')
+                                    kill()
+                                    if after == 'waits again':
+                                        yield from sim.gwait(5, val='yielded')
+                                    return 'returned'
+
+                                async def c():
+                                    await sim.wait(1, val='before')
+                                    kill()
+                                    if after == 'waits again':
+                                        await sim.wait(5, val='yielded')
+                                    return 'returned'
+
+                                def same_time():
+                                    yield from sim.gwait(1)
+                                    log['same time'] = (sim.time, P['p'].value)
+
+                                def joiner():
+                                    try:
+                                        yield from sim.gwait(cond=P['p'])
+                                        log['gwait(cond=p)'] = (sim.time, P['p'].value)
+                                    except KeyError as e:
+                                        log['gwait(cond=p)'] = (sim.time, e.args)
+
+                                async def awaiter():
+                                    try:
+                                        await P['p']
+                                        log['await p'] = (sim.time, P['p'].value)
+                                    except KeyError as e:
+                                        log['await p'] = (sim.time, e.args)
+
+                                def filtered(f):
+                                    ev = yield from f.gwait()
+                                    log['filter'] = (sim.time, ev)
+
+                                made.append(g() if style == 'generator' else c())
+                                try:
+                                    P['p'] = p = sim.schedule(0, made[-1])
+                                    for watcher in (same_time, joiner, awaiter, lambda: filtered(DSFilter(p, sim=sim))):
+                                        made.append(watcher())
+                                        sim.schedule(0, made[-1])
+                                    signals = _finish_signals(sim, p)
+                                    sim.run(10)
+                                    kept = self._kept(how)
+                                    self.assertKept(p, kept)
+                                    self.assertEqual(signals, [(1, p.value, p.exc)])
+                                    self.assertEqual(log['same time'], (1, kept[0]))
+                                    if how == 'finish':
+                                        self.assertEqual(log['gwait(cond=p)'], (1, 'killed'))
+                                        self.assertEqual(log['await p'], (1, 'killed'))
+                                        self.assertEqual(log['filter'], (1, 'killed'))
+                                    else:
+                                        self.assertEqual(log['gwait(cond=p)'], (1, ('killed',)))
+                                        self.assertEqual(log['await p'], (1, ('killed',)))
+                                        self.assertNotIn('filter', log)
+                                finally:
+                                    for schedulable in made:
+                                        schedulable.close()
+
+    def test6_calls_made_while_it_runs_on(self):
+        ''' After a kill while the generator runs, a finish() or fail() made while it runs on
+        (sim.pid is the process) is ignored: one of its own, or the fail() which
+        send_object() makes for a ValueError raised out of it, which still propagates. Other
+        code still writes, as for a DSFuture, and signals the finish endpoint again: a
+        process the generator calls after the kill, the process which resumed the generator
+        (the value put back is then the one it wrote) and code outside the run. Neither call
+        clears what the other set. '''
+        for style in STYLES:
+            for first in KILLS:
+                for second in KILLS:
+                    for by in ('itself', 'a ValueError', 'a process it calls', 'the process which resumed it', 'code outside the run'):
+                        for tq in QUEUES:
+                            with self.subTest(style=style, first=first, second=second, by=by, tq=tq.__name__):
+                                sim = _sim(tq)
+                                log, P, made = [], {}, []
+
+                                def ran_on():
+                                    ''' What the generator does after its kill, before it waits again. '''
+                                    if by == 'itself':
+                                        _kill(sim.pid, second, 'own')
+                                    elif by == 'a ValueError':
+                                        raise ValueError('late')
+                                    elif by == 'a process it calls':
+                                        sim.send_object(P['q'], 'go')
+
+                                def g():
+                                    yield from sim.gwait(val='before')
+                                    _kill(sim.pid, first, 'killed')
+                                    ran_on()
+                                    yield from sim.gwait(5, val='yielded')
+
+                                async def c():
+                                    await sim.wait(val='before')
+                                    _kill(sim.pid, first, 'killed')
+                                    ran_on()
+                                    await sim.wait(5, val='yielded')
+
+                                def called():
+                                    yield from sim.gwait()
+                                    _kill(P['p'], second, 'other')
+
+                                def resumer():
+                                    yield from sim.gwait(1)
+                                    try:
+                                        sim.send_object(P['p'], 'go')
+                                    except ValueError as e:
+                                        log.append(('raised', e.args))
+                                    if by == 'the process which resumed it':
+                                        _kill(P['p'], second, 'other')
+
+                                made.append(g() if style == 'generator' else c())
+                                try:
+                                    P['p'] = p = sim.schedule(0, made[-1])
+                                    for name, other in (('q', called), ('r', resumer)):
+                                        made.append(other())
+                                        P[name] = sim.schedule(0, made[-1])
+                                    signals = _finish_signals(sim, p)
+                                    sim.run(2)
+                                    if by == 'code outside the run':
+                                        _kill(p, second, 'other')
+                                    sim.run(10)
+                                    value, exc_args = self._kept(first)
+                                    if by in ('a process it calls', 'the process which resumed it', 'code outside the run'):
+                                        if second == 'finish':
+                                            value = 'other'
+                                        else:
+                                            exc_args = ('other',)
+                                    self.assertKept(p, (value, exc_args))
+                                    self.assertEqual(len(signals), 1 if by in ('itself', 'a ValueError') else 2)
+                                    self.assertEqual(log, [('raised', ('late',))] if by == 'a ValueError' else [])
+                                finally:
+                                    for schedulable in made:
+                                        schedulable.close()
+
+    def test7_agent_state_stays(self):
+        ''' A DSAgent whose process is terminated while its generator runs keeps the state of
+        that termination, 'finished' or 'failed', with one state change for it: the return
+        of the generator, a ValueError raised out of it and its own later finish() / fail()
+        change neither the state nor the process. '''
+        for style in STYLES:
+            for first in KILLS:
+                for then in ('returns', 'calls finish()', 'calls fail()', 'raises ValueError'):
+                    for tq in QUEUES:
+                        with self.subTest(style=style, first=first, then=then, tq=tq.__name__):
+                            sim = _sim(tq)
+                            changes = []
+
+                            def ran_on(agent):
+                                if then == 'calls finish()':
+                                    agent._scheduled_process.finish('own')
+                                elif then == 'calls fail()':
+                                    agent._scheduled_process.fail(KeyError('own'))
+                                elif then == 'raises ValueError':
+                                    raise ValueError('late')
+
+                            class GeneratorAgent(DSAgent):
+                                def process(self):
+                                    yield from self.sim.gwait(1, val='before')
+                                    _kill(self._scheduled_process, first, 'killed')
+                                    ran_on(self)
+                                    return 'returned'
+
+                            class CoroutineAgent(DSAgent):
+                                async def process(self):
+                                    await self.sim.wait(1, val='before')
+                                    _kill(self._scheduled_process, first, 'killed')
+                                    ran_on(self)
+                                    return 'returned'
+
+                            agent = (GeneratorAgent if style == 'generator' else CoroutineAgent)(sim=sim)
+                            p = agent._scheduled_process
+                            try:
+                                agent.tx_changed.add_subscriber(DSCallback(
+                                    lambda e: changes.append((e['prev_state'], e['state'])) if e['change_type'] == 'state' else None,
+                                    sim=sim), DSPub.Phase.PRE)
+                                if then == 'raises ValueError':
+                                    with self.assertRaises(ValueError):
+                                        sim.run(10)
+                                sim.run(10)
+                                state = 'finished' if first == 'finish' else 'failed'
+                                self.assertEqual(agent.state, state)
+                                self.assertEqual(changes, [('scheduled', 'running'), ('running', state)])
+                                self.assertKept(p, self._kept(first))
+                            finally:
+                                p.generator.close()
+
+    def test8_asyncio_task(self):
+        ''' An asyncio parity Task terminated while its coroutine runs: its done callback runs
+        once and reads the value or exception of that termination, which result() returns
+        or raises, and run_until_complete() too. '''
+        for how in KILLS:
+            for after in ('waits again', 'returns'):
+                for until in ('run()', 'run_until_complete()'):
+                    for tq in QUEUES:
+                        with self.subTest(how=how, after=after, until=until, tq=tq.__name__):
+                            sim = DSAsyncSimulation(timequeue=tq)
+                            done = []
+
+                            async def c():
+                                await sim.sleep(1)
+                                _kill(sim.pid, how, 'killed')
+                                if after == 'waits again':
+                                    await sim.sleep(5)
+                                return 'returned'
+
+                            coro = c()
+                            try:
+                                t = sim.create_task(coro)
+                                t.add_done_callback(lambda e: done.append((sim.time, t.value, t.exc)))
+                                if until == 'run()':
+                                    sim.run(10)
+                                    self.assertEqual(done, [(1, t.value, t.exc)])
+                                    run = t.result
+                                else:
+                                    run = lambda: sim.run_until_complete(t)
+                                if how == 'finish':
+                                    self.assertEqual(run(), 'killed')
+                                else:
+                                    with self.assertRaises(KeyError):
+                                        run()
+                                self.assertFalse(t.cancelled())
+                            finally:
+                                coro.close()
+
+    def test9_put_back_when_the_delivery_ends(self):
+        ''' What the generator yields after the kill is value only until the delivery in which
+        it ran ends. The process which resumed it with sim.send_object() gets the yielded value
+        from the call and reads it as value until it waits, then the value of the kill.
+        Resumed outside run(), the process has its value put back when run() goes on. '''
+        for style in STYLES:
+            for how in KILLS:
+                for where in ('in a process', 'outside run()'):
+                    for tq in QUEUES:
+                        with self.subTest(style=style, how=how, where=where, tq=tq.__name__):
+                            sim = _sim(tq)
+                            seen, P = [], {}
+
+                            def g():
+                                yield from sim.gwait(val='before')
+                                _kill(sim.pid, how, 'killed')
+                                yield from sim.gwait(5, val='yielded')
+
+                            async def c():
+                                await sim.wait(val='before')
+                                _kill(sim.pid, how, 'killed')
+                                await sim.wait(5, val='yielded')
+
+                            def resumer():
+                                yield from sim.gwait(1)
+                                seen.append(('resumed', sim.send_object(P['p'], 'go'), P['p'].value))
+                                yield from sim.gwait(0)
+                                seen.append(('then', P['p'].value))
+
+                            made = [g() if style == 'generator' else c()]
+                            try:
+                                P['p'] = p = sim.schedule(0, made[0])
+                                kept = self._kept(how)
+                                if where == 'in a process':
+                                    made.append(resumer())
+                                    sim.schedule(0, made[-1])
+                                    sim.run(10)
+                                    self.assertEqual(seen, [('resumed', 'yielded', 'yielded'), ('then', kept[0])])
+                                else:
+                                    sim.run(1)
+                                    self.assertEqual(sim.send_object(p, 'go'), 'yielded')
+                                    self.assertEqual(p.value, 'yielded')
+                                    sim.run(2)
+                                    self.assertEqual(sim.time, 2)
+                                self.assertKept(p, kept)
+                            finally:
+                                for schedulable in made:
+                                    schedulable.close()
+
+    def test10_aborted_by_another_process(self):
+        ''' Another process aborts the process, and the generator catches the abort and, as
+        it handles it, terminates its process - itself, or a process it calls does - so
+        while it runs. Then it re-raises the abort, raises another exception, returns or
+        waits again: the termination stays, as when an event resumed the generator - its
+        value or exception, one finish signal, for a DSAgent its state with one state
+        change, for an asyncio Task its result (the Task is not cancelled). abort() - here
+        also Task.cancel() - returns to the aborting process: an exception which propagates
+        out of the generator after the termination is dropped, abort() neither fails the
+        process with it nor raises it. A later abort() of the process does nothing. '''
+        for kind in ('DSProcess', 'DSAgent', 'Task'):
+            for style in STYLES:
+                for how in KILLS:
+                    for via in ('itself', 'a process it called'):
+                        for then in ('re-raises the abort', 'raises KeyError', 'raises ValueError', 'returns', 'waits again'):
+                            for tq in QUEUES:
+                                with self.subTest(kind=kind, style=style, how=how, via=via, then=then, tq=tq.__name__):
+                                    sim = DSAsyncSimulation(timequeue=tq) if kind == 'Task' else _sim(tq)
+                                    log, changes, P, made = [], [], {}, []  # made: the generators / coroutines to close
+                                    kill = self._killer(sim, P, how, via, made)
+
+                                    def ran_on():
+                                        ''' What the generator does after the kill, in its handler of the abort. '''
+                                        if then == 're-raises the abort':
+                                            raise
+                                        if then == 'raises KeyError':
+                                            raise KeyError('late')
+                                        if then == 'raises ValueError':
+                                            raise ValueError('late')
+
+                                    def g():
+                                        try:
+                                            yield from sim.gwait(10, val='before')
+                                        except DSAbortException:
+                                            kill()
+                                            ran_on()
+                                            if then == 'waits again':
+                                                yield from sim.gwait(5, val='yielded')
+                                        return 'returned'
+
+                                    async def c():
+                                        try:
+                                            await sim.wait(10, val='before')
+                                        except DSAbortException:
+                                            kill()
+                                            ran_on()
+                                            if then == 'waits again':
+                                                await sim.wait(5, val='yielded')
+                                        return 'returned'
+
+                                    class GeneratorAgent(DSAgent):
+                                        def process(self):
+                                            return (yield from g())
+
+                                    class CoroutineAgent(DSAgent):
+                                        async def process(self):
+                                            return await c()
+
+                                    def aborter():
+                                        yield from sim.gwait(1)
+                                        log.append(('cancel()', p.cancel()) if kind == 'Task' else ('abort()', p.abort()))
+                                        yield from sim.gwait(1)
+                                        log.append(('aborter runs on', sim.time))
+
+                                    try:
+                                        if kind == 'DSAgent':
+                                            agent = (GeneratorAgent if style == 'generator' else CoroutineAgent)(sim=sim)
+                                            P['p'] = p = agent._scheduled_process
+                                            made.append(p.generator)
+                                            agent.tx_changed.add_subscriber(DSCallback(
+                                                lambda e: changes.append((e['prev_state'], e['state'])) if e['change_type'] == 'state' else None,
+                                                sim=sim), DSPub.Phase.PRE)
+                                        else:
+                                            made.append(g() if style == 'generator' else c())
+                                            P['p'] = p = sim.create_task(made[-1]) if kind == 'Task' else sim.schedule(0, made[-1])
+                                        made.append(aborter())
+                                        sim.schedule(0, made[-1])
+                                        signals = _finish_signals(sim, p)
+                                        sim.run(20)
+                                        kept = self._kept(how)
+                                        self.assertKept(p, kept)
+                                        self.assertEqual(signals, [(1, p.value, p.exc)])
+                                        self.assertEqual(log, [('cancel()', True) if kind == 'Task' else ('abort()', None), ('aborter runs on', 2)])
+                                        if kind == 'DSAgent':
+                                            state = 'finished' if how == 'finish' else 'failed'
+                                            self.assertEqual(agent.state, state)
+                                            self.assertEqual(changes, [('scheduled', 'running'), ('running', state)])
+                                        if kind == 'Task':
+                                            self.assertFalse(p.cancelled())
+                                        p.abort()  # finished: nothing is delivered, nothing changes
+                                        sim.run(30)
+                                        self.assertKept(p, kept)
+                                        self.assertEqual(len(signals), 1)
+                                        self.assertEqual(len(changes), 2 if kind == 'DSAgent' else 0)
+                                    finally:
+                                        for schedulable in made:
+                                            schedulable.close()
+
+    def test11_abort_fails_a_live_process_once(self):
+        ''' abort() fails a process which it finds waiting once, with the exception which
+        propagates out of the generator: the abort itself, uncaught (here re-raised), or an
+        exception the generator raises as it handles the abort. sim.send_object() fails the
+        process with a ValueError already, as for any delivery, and abort() does not fail it
+        again: one fail() call and one finish signal for each exception, and for a DSAgent
+        one state change. abort() returns to the aborting process. '''
+        for kind in ('DSProcess', 'DSAgent'):
+            for style in STYLES:
+                for raised in ('the abort', 'a KeyError', 'a ValueError'):
+                    for tq in QUEUES:
+                        with self.subTest(kind=kind, style=style, raised=raised, tq=tq.__name__):
+                            sim = _sim(tq)
+                            log, changes, made = [], [], []  # made: the generators / coroutines to close
+                            abort = DSAbortException()
+
+                            def handle():
+                                ''' The handler of the abort in the generator. '''
+                                if raised == 'the abort':
+                                    raise
+                                raise (KeyError if raised == 'a KeyError' else ValueError)('late')
+
+                            def g():
+                                try:
+                                    yield from sim.gwait(10, val='before')
+                                except DSAbortException:
+                                    handle()
+
+                            async def c():
+                                try:
+                                    await sim.wait(10, val='before')
+                                except DSAbortException:
+                                    handle()
+
+                            class GeneratorAgent(DSAgent):
+                                def process(self):
+                                    yield from g()
+
+                            class CoroutineAgent(DSAgent):
+                                async def process(self):
+                                    await c()
+
+                            def aborter():
+                                yield from sim.gwait(1)
+                                log.append(('abort()', p.abort(abort)))
+                                yield from sim.gwait(1)
+                                log.append(('aborter runs on', sim.time))
+
+                            try:
+                                if kind == 'DSAgent':
+                                    agent = (GeneratorAgent if style == 'generator' else CoroutineAgent)(sim=sim)
+                                    p = agent._scheduled_process
+                                    made.append(p.generator)
+                                    agent.tx_changed.add_subscriber(DSCallback(
+                                        lambda e: changes.append((e['prev_state'], e['state'])) if e['change_type'] == 'state' else None,
+                                        sim=sim), DSPub.Phase.PRE)
+                                else:
+                                    made.append(g() if style == 'generator' else c())
+                                    p = sim.schedule(0, made[-1])
+                                made.append(aborter())
+                                sim.schedule(0, made[-1])
+                                p.fail = Mock(wraps=p.fail)
+                                signals = _finish_signals(sim, p)
+                                sim.run(20)
+                                if raised == 'the abort':
+                                    self.assertIs(p.exc, abort)
+                                else:
+                                    self.assertIs(type(p.exc), KeyError if raised == 'a KeyError' else ValueError)
+                                    self.assertEqual(p.exc.args, ('late',))
+                                p.fail.assert_called_once_with(p.exc)
+                                self.assertEqual(signals, [(1, 'before', p.exc)])
+                                self.assertEqual(log, [('abort()', None), ('aborter runs on', 2)])
+                                if kind == 'DSAgent':
+                                    self.assertEqual(agent.state, 'failed')
+                                    self.assertEqual(changes, [('scheduled', 'running'), ('running', 'failed')])
+                            finally:
+                                for schedulable in made:
+                                    schedulable.close()
+
+    def test12_aborted_by_a_process_it_called(self):
+        ''' A process which the generator called synchronously aborts the process. The
+        generator runs, so sim.send_object() cannot resume it ("generator / coroutine
+        already executing") and fails the process with that ValueError - a termination
+        while the generator runs. abort() does not fail it again and returns: one fail()
+        call, one finish signal. The generator runs on and changes the process no more. '''
+        for style in STYLES:
+            for tq in QUEUES:
+                with self.subTest(style=style, tq=tq.__name__):
+                    sim = _sim(tq)
+                    log, P, made = [], {}, []  # made: the generators / coroutines to close
+
+                    def aborter():
+                        yield from sim.gwait()  # woken by the call
+                        log.append(('abort()', P['p'].abort()))
+
+                    def g():
+                        yield from sim.gwait(1, val='before')
+                        sim.send_object(P['a'], 'go')
+                        log.append(('runs on', sim.pid.finished()))
+                        yield from sim.gwait(5, val='yielded')
+
+                    async def c():
+                        await sim.wait(1, val='before')
+                        sim.send_object(P['a'], 'go')
+                        log.append(('runs on', sim.pid.finished()))
+                        await sim.wait(5, val='yielded')
+
+                    try:
+                        made.append(g() if style == 'generator' else c())
+                        P['p'] = p = sim.schedule(0, made[-1])
+                        made.append(aborter())
+                        P['a'] = sim.schedule(0, made[-1])
+                        p.fail = Mock(wraps=p.fail)
+                        signals = _finish_signals(sim, p)
+                        with patch('dssim.simulation._exiting', True):  # no report of the cyclic signal
+                            sim.run(20)
+                        self.assertIs(type(p.exc), ValueError)
+                        self.assertEqual(str(p.exc), f'{style} already executing')
+                        p.fail.assert_called_once_with(p.exc)
+                        self.assertEqual(signals, [(1, 'before', p.exc)])
+                        self.assertEqual(log, [('abort()', None), ('runs on', True)])
+                    finally:
+                        for schedulable in made:
+                            schedulable.close()
+
+    def test13_abort_of_a_finished_process_delivers_nothing(self):
+        ''' abort() of a process which started and is finished delivers nothing, as for a
+        finished future, so none of its code runs: the send() of a process which raises
+        for an exception delivered once it finished (abort() would fail it with that
+        exception) is not called, the process stays as it is and its finish endpoint does
+        not signal again - however it finished, also while its generator ran. '''
+        delivered = []
+
+        class Raising(DSProcess):
+            def send(self, event):
+                if self._finished and isinstance(event, Exception):
+                    delivered.append(event)
+                    raise KeyError('delivered')
+                return super().send(event)
+
+        for ended in ('returned', 'finish()', 'fail()', 'abort()', 'killed while it runs'):
+            for style in STYLES:
+                for tq in QUEUES:
+                    with self.subTest(ended=ended, style=style, tq=tq.__name__):
+                        sim = _sim(tq)
+                        delivered.clear()
+
+                        def g():
+                            yield from sim.gwait(1, val='before')
+                            if ended == 'killed while it runs':
+                                sim.pid.finish('killed')
+                            elif ended != 'returned':
+                                yield from sim.gwait(10, val='waits')
+                            return 'returned'
+
+                        async def c():
+                            await sim.wait(1, val='before')
+                            if ended == 'killed while it runs':
+                                sim.pid.finish('killed')
+                            elif ended != 'returned':
+                                await sim.wait(10, val='waits')
+                            return 'returned'
+
+                        schedulable = g() if style == 'generator' else c()
+                        try:
+                            p = Raising(schedulable, sim=sim).schedule(0)
+                            signals = _finish_signals(sim, p)
+                            sim.run(2)
+                            if ended == 'finish()':
+                                p.finish('finished')
+                            elif ended == 'fail()':
+                                p.fail(KeyError('failed'))
+                            elif ended == 'abort()':
+                                p.abort()
+                            self.assertTrue(p.finished())
+                            kept = (p.value, p.exc)
+                            p.abort()
+                            p.abort(ValueError('custom'))
+                            sim.run(100)
+                            self.assertEqual(delivered, [])
+                            self.assertEqual((p.value, p.exc), kept)
+                            self.assertEqual(len(signals), 1)
+                        finally:
+                            schedulable.close()
+
+    def test14_a_base_exception_propagates_out_of_abort(self):
+        ''' A BaseException which is not an Exception - here a KeyboardInterrupt which the
+        handler of the abort raises - propagates out of abort() to its caller, as out of
+        sim.run(): abort() neither fails the process with it nor drops it, and the process
+        is left unfinished, with no finish signal. '''
+        for style in STYLES:
+            for tq in QUEUES:
+                with self.subTest(style=style, tq=tq.__name__):
+                    sim = _sim(tq)
+
+                    def g():
+                        try:
+                            yield from sim.gwait(10, val='before')
+                        except DSAbortException:
+                            raise KeyboardInterrupt('handler')
+
+                    async def c():
+                        try:
+                            await sim.wait(10, val='before')
+                        except DSAbortException:
+                            raise KeyboardInterrupt('handler')
+
+                    schedulable = g() if style == 'generator' else c()
+                    try:
+                        p = sim.schedule(0, schedulable)
+                        p.fail = Mock(wraps=p.fail)
+                        signals = _finish_signals(sim, p)
+                        sim.run(1)
+                        with self.assertRaises(KeyboardInterrupt) as cm:
+                            p.abort()
+                        self.assertEqual(cm.exception.args, ('handler',))
+                        sim.run(20)
+                        p.fail.assert_not_called()
+                        self.assertEqual((p.finished(), p.exc, signals), (False, None, []))
+                    finally:
+                        schedulable.close()
 
 
 # ---------------------------------------------------------------------------

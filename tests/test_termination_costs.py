@@ -19,11 +19,11 @@ test_return_without_cleanup.py and test_stale_entries.py pin most terminations;
 this file pins the rest:
 
 - No search for a DSProcess terminated while its generator runs (it finishes or
-  fails itself, or a DSAgent helper aborts it again), nor for a process aborted,
-  finished or failed before its start, which removes its start-up entry from
-  that entry's time slot only. With many events queued, such a termination looks
-  at none of their buckets. The event other code queued for the process stays
-  queued, is delivered later and ignored.
+  fails itself), for a DSAgent aborted in one of its helpers, nor for a process
+  aborted, finished or failed before its start, which removes its start-up entry
+  from that entry's time slot only. With many events queued, such a termination
+  looks at none of their buckets. The event other code queued for the process
+  stays queued, is delivered later and ignored.
 - The documented costs of such a leftover, for terminations which searched the
   queues before (an abort, a future finished by a call): until it is due, it
   keeps the subscriber referenced, and a live event due at an equal time joins
@@ -32,9 +32,7 @@ this file pins the rest:
   while its generator runs, and the second of two kills while the generator
   waits, for a DSLiteProcess but not for a DSProcess.
 '''
-import contextlib
 import gc
-import io
 import unittest
 import weakref
 from collections import deque
@@ -198,10 +196,10 @@ class TestNoSearch(unittest.TestCase):
                         finally:
                             schedulable.close()
 
-    def test2_dsprocess_aborted_again_by_a_dsagent_helper(self):
-        ''' The gwait() / wait() helper of a DSAgent catches the exception of abort(),
-        aborts the process again while its generator runs, and re-raises: neither
-        termination searches the queues. '''
+    def test2_dsprocess_aborted_in_a_dsagent_helper(self):
+        ''' The exception of abort() propagates out of the gwait() / wait() helper of a
+        DSAgent, which does not abort the process again: the one termination does not
+        search the queues. '''
         for style in STYLES:
             for tq in QUEUES:
                 with self.subTest(style=style, tq=tq.__name__):
@@ -214,8 +212,7 @@ class TestNoSearch(unittest.TestCase):
                         self.assertEqual(sim.time_queue.event_count(), M + 2)  # the leftover, the helper's timeout
                         _forbid_cleanup(sim)
                         looked = _SpyBucket.iterations
-                        with contextlib.redirect_stdout(io.StringIO()):  # the report of the second abort
-                            p.abort()
+                        p.abort()
                         sim.run(3)
                         self._assert_no_search(sim, looked)
                         self.assertIsInstance(p.exc, DSAbortException)

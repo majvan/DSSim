@@ -108,6 +108,27 @@ class DSProcess(DSFuture, SignalMixin):
             # switches pid context to the process and then restores it safely.
             return p.sim.send_object(p, _StartProcess)
 
+    class _Restore(ISubscriber):
+        ''' Puts back the value of a process terminated while its generator runs (see
+        finish()): send() stores what the generator yields as it runs on. Queued at the
+        head of now_queue, ahead of the finish signal of the process, it is delivered by
+        run() right after the delivery in which the generator runs, before any other
+        queued event. Left in now_queue - that delivery ran outside run(), or an
+        exception left run() - it is delivered when run() goes on, after the events the
+        time queue holds for that time, and still ahead of the finish signal. '''
+        def __init__(self, process: 'DSProcess', value: EventType) -> None:
+            self.process = process
+            self.value = value  # a finish() by other code in the meantime updates it
+
+        def send(self, event: EventType) -> None:
+            process = self.process
+            process._restore = None
+            process.value = self.value
+
+    # The pending _Restore of a process terminated while its generator runs (a class
+    # default: other processes cost no store).
+    _restore: Optional[_Restore] = None
+
     def __init__(self, generator: Union[Generator, Coroutine], *args: Any, **kwargs: Any) -> None:
         ''' Initializes DSProcess. The input has to be a generator function. '''
         self.generator = generator
@@ -306,13 +327,28 @@ class DSProcess(DSFuture, SignalMixin):
         return self
 
     def abort(self, exc: Optional[Exception] = None) -> None:
-        ''' Aborts the process.
+        ''' Aborts the process with `exc` (by default a DSAbortException).
 
         If the process has not yet started (still sitting in the time queue),
         fail() removes the starter entry from the queue and marks the process
-        as failed — no generator code ever runs.  If the process has already
-        started, the base-class behaviour applies (send DSAbortException into
-        the running generator).
+        as failed — no generator code ever runs.  If the process has started and
+        is not finished, sim.send_object() sends the exception into its generator.
+        An exception which propagates out of the generator then - the one sent, or
+        one it raised as it handled it - fails the process once, and abort() does
+        not raise it; a BaseException which is not an Exception (e.g. a
+        KeyboardInterrupt) propagates out of abort(), which fails nothing with it.
+        sim.send_object() fails the process with a ValueError itself -
+        one raised out of the generator, or the one it gets when the generator runs
+        and cannot be resumed (a process it called aborts it) - and abort() does not
+        fail it again. A process which started and is finished ignores abort(), as a
+        finished future does.
+
+        If the generator terminated its process as it handled the exception - it
+        called finish() or fail(), or a process it called did - that termination
+        stays (see finish()), and abort() drops an exception which propagates out
+        of the generator after it: it neither fails the process with it nor raises
+        it to its caller, which did not cause it (e.g. the abort, re-raised by a
+        handler which finished the process first).
 
         The exception ends the waits and timeout contexts it propagates through,
         which remove what they queued (a context around a handler which catches it
@@ -323,8 +359,16 @@ class DSProcess(DSFuture, SignalMixin):
             if exc is None:
                 exc = DSAbortException(self)
             self.fail(exc)
-        else:
-            super().abort(exc)
+        elif not self._finished:
+            if exc is None:
+                exc = DSAbortException(self)
+            try:
+                self.sim.send_object(self, exc)
+            except Exception as e:
+                # Unless sim.send_object() failed it (a ValueError), or it terminated while
+                # its generator ran (see finish()): that termination stays.
+                if not self._finished:
+                    self.fail(e)
 
     def started(self) -> bool:
         return self._started
@@ -357,13 +401,41 @@ class DSProcess(DSFuture, SignalMixin):
         events are pending: the generator returned or raised (also after abort()),
         never started (its start-up entry goes here, from its time slot), runs (it
         terminated itself, or a process it called synchronously terminated it: it
-        runs on - what it yields still becomes value, and a return finishes it again
-        - and its waits and timeout contexts remove their entries only as far as it
-        runs on, as once it waits again it is never resumed), or the process was
+        runs on, and its waits and timeout contexts remove their entries only as far
+        as it runs on, as once it waits again it is never resumed), or the process was
         terminated before. Any other event still queued for it is delivered later and ignored
         (see send() and DSSimulation.cleanup()).
+
+        A generator which runs on after the termination changes the process no more. A
+        finish() or fail() made while it runs on (sim.pid is the process) is ignored: one
+        of its own, or the finish() for its return or the fail() for a ValueError raised
+        out of it, which send_object() makes. abort() does not fail it either with an
+        exception which propagates out of the generator it resumed: it drops it (see
+        abort()). What it yields - send() stores it as value - is put back by an entry
+        which the termination queues at the head of now_queue: run() handles it right
+        after the delivery in which the generator runs, before any other queued event, so
+        before the finish signal reaches the waiters. Only code which runs on in that
+        delivery after the yield - e.g. the process which resumed it with
+        sim.send_object() or abort() - sees the yielded value (if that delivery ran
+        outside run(), or an exception left run(), until run() goes on and has handled
+        the events the time queue holds for that time). finish() and fail() called by
+        other code still write, as for a DSFuture (see DSFuture.finish()).
         '''
-        suspended = not self._finished and not is_closed(self.generator) and is_suspended(self.generator)
+        if self._finished:
+            if self.sim.pid is self:
+                return value  # its generator runs on after the termination (see above)
+            suspended = False
+            if self._restore is not None:
+                self._restore.value = value  # put back this value instead
+        elif is_closed(self.generator):
+            suspended = False
+        elif is_suspended(self.generator):
+            suspended = True
+        else:
+            suspended = False
+            if self._started:  # its generator runs: what it yields next becomes value
+                self._restore = restore = self._Restore(self, value)
+                self.sim.now_queue.appendleft((restore, None))
         self._finished = True
         self.value = value
         self._cleanup_starter()
@@ -377,8 +449,21 @@ class DSProcess(DSFuture, SignalMixin):
 
     def fail(self, exc: Exception) -> Exception:
         ''' Terminate the process with the exception `exc`; what is still queued for
-        it is left or removed as by finish(). '''
-        suspended = not self._finished and not is_closed(self.generator) and is_suspended(self.generator)
+        it is left or removed, and a generator which runs on after the termination
+        changes the process no more, as with finish(). '''
+        if self._finished:
+            if self.sim.pid is self:
+                return exc  # its generator runs on after the termination (see finish())
+            suspended = False
+        elif is_closed(self.generator):
+            suspended = False
+        elif is_suspended(self.generator):
+            suspended = True
+        else:
+            suspended = False
+            if self._started:  # its generator runs: what it yields next becomes value
+                self._restore = restore = self._Restore(self, self.value)
+                self.sim.now_queue.appendleft((restore, None))
         self._finished = True
         self.exc = exc
         self._cleanup_starter()

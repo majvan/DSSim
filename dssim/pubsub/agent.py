@@ -34,7 +34,6 @@ class AgentContainerMixin:
             retval = await container.put(timeout, self, **policy_params)
         except DSAbortException:
             self.tx_changed.has_subscribers() and self._fire_changed('enter_abort', container=container, timeout=timeout)
-            self._scheduled_process.abort()
             raise
         self.tx_changed.has_subscribers() and self._fire_changed('enter', container=container, timeout=timeout, success=(retval is not None), result=retval)
         return retval
@@ -44,7 +43,6 @@ class AgentContainerMixin:
             retval = yield from container.gput(timeout, self, **policy_params)
         except DSAbortException:
             self.tx_changed.has_subscribers() and self._fire_changed('genter_abort', container=container, timeout=timeout)
-            self._scheduled_process.abort()
             raise
         self.tx_changed.has_subscribers() and self._fire_changed('genter', container=container, timeout=timeout, success=(retval is not None), result=retval)
         return retval
@@ -70,7 +68,6 @@ class AgentContainerMixin:
             retval = await container.get(timeout, **policy_params)
         except DSAbortException:
             self.tx_changed.has_subscribers() and self._fire_changed('pop_abort', container=container, timeout=timeout)
-            self._scheduled_process.abort()
             raise
         self.tx_changed.has_subscribers() and self._fire_changed('pop', container=container, timeout=timeout, success=(retval is not None), result=retval)
         return retval
@@ -80,7 +77,6 @@ class AgentContainerMixin:
             retval = yield from container.gget(timeout, **policy_params)
         except DSAbortException:
             self.tx_changed.has_subscribers() and self._fire_changed('gpop_abort', container=container, timeout=timeout)
-            self._scheduled_process.abort()
             raise
         self.tx_changed.has_subscribers() and self._fire_changed('gpop', container=container, timeout=timeout, success=(retval is not None), result=retval)
         return retval
@@ -203,21 +199,13 @@ class DSAgent(DSComponent, AgentProbeMixin, AgentContainerMixin, AgentResourceMi
 
     def hold(self, timeout: TimeType = float('inf'), val: EventType = True) -> Generator[EventType, EventType, EventType]:
         '''Pause this agent for a duration (maps to gsleep).'''
-        try:
-            retval = yield from self.sim.gsleep(timeout=timeout, val=val)
-        except DSAbortException:
-            self._scheduled_process.abort()
-            raise
+        retval = yield from self.sim.gsleep(timeout=timeout, val=val)
         self.tx_changed.has_subscribers() and self._fire_changed('hold', timeout=timeout, event=retval)
         return retval
 
     def passivate(self, timeout: TimeType = float('inf'), val: EventType = True) -> Generator[EventType, EventType, EventType]:
         '''Wait until this agent receives any event (or timeout).'''
-        try:
-            retval = yield from self.sim.gwait(timeout=timeout, cond=AlwaysTrue, val=val)
-        except DSAbortException:
-            self._scheduled_process.abort()
-            raise
+        retval = yield from self.sim.gwait(timeout=timeout, cond=AlwaysTrue, val=val)
         self.tx_changed.has_subscribers() and self._fire_changed('passivate', timeout=timeout, event=retval)
         return retval
 
@@ -227,20 +215,12 @@ class DSAgent(DSComponent, AgentProbeMixin, AgentContainerMixin, AgentResourceMi
         self.signal(event)
 
     async def wait(self, timeout: TimeType = float('inf'), cond: CondType = AlwaysTrue) -> EventType:
-        try:
-            retval = await self.sim.wait(timeout, cond=cond)
-        except DSAbortException:
-            self._scheduled_process.abort()
-            raise
+        retval = await self.sim.wait(timeout, cond=cond)
         self.tx_changed.has_subscribers() and self._fire_changed('wait', timeout=timeout, event=retval)
         return retval
 
     def gwait(self, timeout: TimeType = float('inf'), cond: CondType = AlwaysTrue) -> Generator[EventType, EventType, EventType]:
-        try:
-            retval = yield from self.sim.gwait(timeout, cond=cond)
-        except DSAbortException:
-            self._scheduled_process.abort()
-            raise
+        retval = yield from self.sim.gwait(timeout, cond=cond)
         self.tx_changed.has_subscribers() and self._fire_changed('gwait', timeout=timeout, event=retval)
         return retval
 
@@ -259,11 +239,15 @@ class _ComponentProcess(DSProcess):
         self._component._set_state('running', reason='process_start')
 
     def finish(self, value: EventType) -> EventType:
+        if self._finished and self.sim.pid is self:
+            return value  # its generator runs on after the termination: ignored (see DSProcess.finish())
         retval = super().finish(value)
         self._component._set_state('finished', reason='process_finish', value=value)
         return retval
 
     def fail(self, exc: Exception) -> Exception:
+        if self._finished and self.sim.pid is self:
+            return exc  # its generator runs on after the termination: ignored (see DSProcess.finish())
         retval = super().fail(exc)
         self._component._set_state('failed', reason='process_fail', exc=repr(exc))
         return retval

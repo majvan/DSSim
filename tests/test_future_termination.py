@@ -363,6 +363,30 @@ class TestDeliveriesAreIgnored(unittest.TestCase):
                     self.assertEqual((fut.value, fut.exc), ('v', None))
                     self.assertEqual(log, [(0, 'v', 'NoneType')])
 
+    def test7_abort_ended_by_stop_iteration(self):
+        ''' abort() of a pending future whose send() raises StopIteration - as one which
+        runs a generator does when the generator returns - finishes it with the value of
+        the StopIteration, not with the StopIteration: for a direct-send future, to whose
+        send() abort() delivers itself, as for one sim.send_object() delivers to. '''
+        class Returning(DSFuture):
+            def send(self, event):
+                raise StopIteration('returned')
+
+        class DirectReturning(_DirectSend):
+            def send(self, event):
+                raise StopIteration('returned')
+
+        for cls in (Returning, DirectReturning):
+            for tq in QUEUES:
+                with self.subTest(cls=cls.__name__, tq=tq.__name__):
+                    sim = _sim(PubSubLayer2, tq)
+                    fut = cls(sim=sim)
+                    log = _endpoint_log(sim, fut)
+                    fut.abort()
+                    sim.run(100)
+                    self.assertEqual((fut.value, fut.exc), ('returned', None))
+                    self.assertEqual(log, [(0, 'returned', 'NoneType')])
+
 
 # ---------------------------------------------------------------------------
 # DSFuture.send() is left as it is
