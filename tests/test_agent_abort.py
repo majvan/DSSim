@@ -21,8 +21,7 @@ bare process waiting in the wrapped call would. An uncaught abort fails a DSAgen
 once, with that exception - one finish signal, one 'failed' state event, no report
 of a cyclic signal - and process() which catches it carries on. A DSLiteAgent gets
 no second exception queued: caught, the abort does not reach its next wait;
-uncaught, it leaves nothing queued for the process. The same holds for the legacy
-QueueMixin and ContainerMixin helpers.
+uncaught, it leaves nothing queued for the process.
 '''
 import contextlib
 import io
@@ -31,8 +30,6 @@ from unittest.mock import Mock, patch
 
 from dssim import DSAgent, DSSimulation, LiteLayer2, PubSubLayer2, TQBinTree, TQBisect, DSAbortException
 from dssim.lite.agent import DSLiteAgent
-from dssim.pubsub.components.container import ContainerMixin
-from dssim.pubsub.components.queue import QueueMixin
 
 QUEUES = (TQBinTree, TQBisect)
 HELPERS = ('hold', 'passivate', 'gwait', 'genter', 'gpop', 'wait', 'enter', 'pop')
@@ -372,57 +369,6 @@ class TestLiteAgentAbortedInAHelper(unittest.TestCase):
                         self.assertEqual(log, [('started', 0)])
                     finally:
                         schedulable.close()
-
-
-# ---------------------------------------------------------------------------
-# The legacy helpers of components/queue.py and components/container.py
-# ---------------------------------------------------------------------------
-
-class TestLegacyMixinsAborted(unittest.TestCase):
-
-    def test1_abort_propagates_out_of_the_legacy_helpers(self):
-        ''' QueueMixin and ContainerMixin, mixed in ahead of DSAgent's own helpers: the abort
-        fails the process once, with its exception (not an UnboundLocalError of the helper). '''
-        components = (
-            (QueueMixin, lambda sim: sim.queue(capacity=1), lambda sim: sim.queue()),
-            (ContainerMixin, lambda sim: sim.container(capacity=1), lambda sim: sim.container()),
-        )
-        for mixin, make_full, make_empty in components:
-            for helper in ('genter', 'gpop', 'enter', 'pop'):
-                for tq in QUEUES:
-                    with self.subTest(mixin=mixin.__name__, helper=helper, tq=tq.__name__):
-                        sim = _sim(PubSubLayer2, tq)
-                        full, empty = make_full(sim), make_empty(sim)
-                        full.put_nowait('occupant')
-                        target = full if helper in ('genter', 'enter') else empty
-
-                        class GeneratorAgent(mixin, DSAgent):
-                            scheduled_process = property(lambda self: self._scheduled_process)
-
-                            def process(self):
-                                yield from getattr(self, helper)(target, 10)
-
-                        class CoroutineAgent(mixin, DSAgent):
-                            scheduled_process = property(lambda self: self._scheduled_process)
-
-                            async def process(self):
-                                await getattr(self, helper)(target, 10)
-
-                        agent = (CoroutineAgent if helper in ASYNC_HELPERS else GeneratorAgent)(sim=sim)
-                        p = agent._scheduled_process
-                        try:
-                            sim.run(1)
-                            p.fail = Mock(wraps=p.fail)
-                            exc = DSAbortException()
-                            with _armed_report(), contextlib.redirect_stdout(io.StringIO()) as out:
-                                p.abort(exc)
-                                sim.run(3)
-                            self.assertEqual(out.getvalue(), '')
-                            p.fail.assert_called_once_with(exc)
-                            self.assertIs(p.exc, exc)
-                            self.assertEqual(agent.state, 'failed')
-                        finally:
-                            p.generator.close()
 
 
 if __name__ == '__main__':

@@ -694,35 +694,6 @@ class DSQueue(QueueProbeMixin, DSStatefulComponent, SignalMixin):
         return item in self._buffer
 
 
-# In the following, self is in fact of type DSAgent, but PyLance makes troubles with variable types
-class QueueMixin:
-    async def enter(self: Any, queue: DSQueue, timeout: TimeType = float('inf'), **policy_params: Any) -> EventType:
-        retval = await queue.put(timeout, self, **policy_params)
-        return retval
-
-    def genter(self: Any, queue: DSQueue, timeout: TimeType = float('inf'), **policy_params) -> Generator[EventType, EventType, EventType]:
-        retval = yield from queue.gput(timeout, self, **policy_params)
-        return retval
-
-    def enter_nowait(self: Any, queue: DSQueue) -> Optional[EventType]:
-        retval = queue.put_nowait(self)
-        return retval
-
-    def leave(self: Any, queue: DSQueue) -> None:
-        queue.remove(self)
-
-    async def pop(self: Any, queue: DSQueue, timeout: TimeType = float('inf'), **policy_params: Any) -> Optional[EventType]:
-        retval = await queue.get(timeout, **policy_params)
-        return retval
-
-    def gpop(self: Any, queue: DSQueue, timeout: TimeType = float('inf'), **policy_params: Any) -> Generator[EventType, EventType, EventType]:
-        retval = yield from queue.gget(timeout, **policy_params)
-        return retval
-
-    def pop_nowait(self: Any, queue: DSQueue) -> EventType:
-        return queue.get_nowait()
-
-
 # In the following, self is in fact of type DSSimulation, but PyLance makes troubles with variable types
 class SimQueueMixin:
     def queue(self: Any, *args: Any, **kwargs: Any) -> DSQueue:

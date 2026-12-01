@@ -324,35 +324,6 @@ class DSContainer(DSStatefulComponent, SignalMixin):
         return iter(elements)
 
 
-# In the following, self is in fact of type DSAgent, but PyLance makes troubles with variable types
-class ContainerMixin:
-    async def enter(self: Any, container: DSContainer, timeout: TimeType = float('inf'), **policy_params: Any) -> EventType:
-        retval = await container.put(timeout, self, **policy_params)
-        return retval
-
-    def genter(self: Any, container: DSContainer, timeout: TimeType = float('inf'), **policy_params) -> Generator[EventType, EventType, EventType]:
-        retval = yield from container.gput(timeout, self, **policy_params)
-        return retval
-
-    def enter_nowait(self: Any, container: DSContainer) -> Optional[EventType]:
-        retval = container.put_nowait(self)
-        return retval
-
-    def leave(self: Any, container: DSContainer) -> None:
-        container.remove(self)
-
-    async def pop(self: Any, container: DSContainer, timeout: TimeType = float('inf'), **policy_params: Any) -> Optional[EventType]:
-        retval = await container.get(timeout, **policy_params)
-        return retval
-
-    def gpop(self: Any, container: DSContainer, timeout: TimeType = float('inf'), **policy_params: Any) -> Generator[EventType, EventType, EventType]:
-        retval = yield from container.gget(timeout, **policy_params)
-        return retval
-
-    def pop_nowait(self: Any, container: DSContainer) -> EventType:
-        return container.get_nowait()
-
-
 # In the following, self is in fact of type DSSimulation, but PyLance makes troubles with variable types
 class SimContainerMixin:
     def container(self: Any, *args: Any, **kwargs: Any) -> DSContainer:
