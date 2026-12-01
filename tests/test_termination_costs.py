@@ -33,6 +33,7 @@ this file pins the rest:
   waits, for a DSLiteProcess but not for a DSProcess.
 '''
 import gc
+import sys
 import unittest
 import weakref
 from collections import deque
@@ -51,6 +52,16 @@ LEFT = 5      # when the event other code queued for the subscriber is due
 
 def _sim(layer, tq):
     return DSSimulation(layer2=layer, timequeue=tq)
+
+
+def _debugger_attached():
+    ''' Whether a debugger runs the test (pydevd: debugpy, e.g. VS Code's "Debug Test", or
+    PyCharm). It keeps the traceback of the last exception raised, and so its frames: the
+    exception of an abort holds the frame of the process's send(), whose self is the
+    process, which would be freed otherwise. '''
+    monitoring = getattr(sys, 'monitoring', None)  # Python 3.12+
+    return 'pydevd' in sys.modules or (
+        monitoring is not None and monitoring.get_tool(monitoring.DEBUGGER_ID) is not None)
 
 
 def _spawn(sim, schedulable, time=0):
@@ -330,6 +341,8 @@ class TestLeftoverCosts(unittest.TestCase):
         ''' The leftover keeps the subscriber alive; once it was delivered, nothing does.
         A DSProcess and a DSFuture are in reference cycles: the test collects them, and
         collects only what it creates. '''
+        if _debugger_attached():
+            self.skipTest('a debugger keeps the frames of the last exception, and so the subscriber, alive')
         gc_enabled = gc.isenabled()
         gc.disable()
         gc.collect()

@@ -1,3 +1,8 @@
 [build-system]
 requires = ["setuptools>=82", "wheel"]
 build-backend = "setuptools.build_meta"
+
+[tool.pytest.ini_options]
+# examples/ holds scripts named test_*.py which run, and assert, when imported:
+# a bare `pytest` collects the unit tests only.
+testpaths = ["tests"]

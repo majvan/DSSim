@@ -43,6 +43,16 @@ def _sim(layer, tq):
     return DSSimulation(layer2=layer, timequeue=tq)
 
 
+def _debugger_attached():
+    ''' Whether a debugger runs the test (pydevd: debugpy, e.g. VS Code's "Debug Test", or
+    PyCharm). It keeps the traceback of the last exception raised, and so its frames: the
+    StopIteration of a generator which returned holds the frame of DSLiteProcess.send(),
+    whose self is the process, which reference counting would free otherwise. '''
+    monitoring = getattr(sys, 'monitoring', None)  # Python 3.12+
+    return 'pydevd' in sys.modules or (
+        monitoring is not None and monitoring.get_tool(monitoring.DEBUGGER_ID) is not None)
+
+
 def _kinds():
     ''' (layer name, kind, tq, sim factory, spawn(sim, generator_fn, coroutine_fn)) for every
     kind of subscriber which can return: processes of both layers and raw generators / coroutines. '''
@@ -342,6 +352,8 @@ class TestEventsLeftQueued(unittest.TestCase):
         ''' The stand-in references its DSLiteProcess weakly, so a process which returned
         is no reference cycle: it is freed as soon as nothing references it any more (here
         the event left for it), without the cyclic garbage collector. '''
+        if _debugger_attached():
+            self.skipTest('a debugger keeps the frames of the last exception, and so the process, alive')
         gc_enabled = gc.isenabled()
         gc.disable()
         try:
