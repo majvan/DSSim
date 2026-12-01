@@ -269,8 +269,8 @@ class TestKillBeforeStart(unittest.TestCase):
 
     def test4_terminated_again(self):
         ''' A process terminated before its start is terminated again without a search:
-        finish() sets the value, fail() the exception, and abort() fails it again as a
-        process which has not started, with a new exception - as DSProcess.abort() does. '''
+        finish() sets the value and fail() the exception, while abort() does nothing - a
+        terminated process ignores it, as one which started and finished does. '''
         for lname, layer in (('lite', LiteLayer2), ('pubsub', PubSubLayer2)):
             for first in KILLS:
                 for second in KILLS:
@@ -304,10 +304,9 @@ class TestKillBeforeStart(unittest.TestCase):
                                         exc = KeyError('again')
                                         p.fail(exc)
                                     else:
+                                        fail = p.fail = Mock(wraps=p.fail)
                                         p.abort()
-                                        self.assertIsInstance(p.exc, DSAbortException)
-                                        self.assertIsNot(p.exc, exc)
-                                        exc = p.exc
+                                        fail.assert_not_called()
                                     self.assertEqual(p.value, value)
                                     self.assertIs(p.exc, exc)
                                     sim.run(100)
@@ -879,6 +878,90 @@ class TestAbortWhileWaiting(unittest.TestCase):
                             self.assertFalse(p.finished())
                     finally:
                         schedulable.close()
+
+
+# ---------------------------------------------------------------------------
+# abort() of a terminated process
+# ---------------------------------------------------------------------------
+
+class TestAbortOfATerminatedProcess(unittest.TestCase):
+
+    def test1_its_generator_is_not_resumed(self):
+        ''' abort() of a DSLiteProcess terminated while its generator waits - finish() or
+        fail() called by other code - or runs - it finished itself - does nothing: nothing
+        is queued for the process, its generator is not resumed (its handler does not run
+        and run() raises nothing), and value and exc stay. '''
+        for how in ('finish', 'fail', 'finished itself'):
+            for style in STYLES:
+                for tq in QUEUES:
+                    with self.subTest(how=how, style=style, tq=tq.__name__):
+                        sim = _sim(LiteLayer2, tq)
+                        log = []
+
+                        def g():
+                            if how == 'finished itself':
+                                sim.pid.finish('itself')
+                            try:
+                                yield from sim.gwait(10)
+                            except DSAbortException:
+                                log.append(('caught', sim.time))
+                                return 'caught'
+                            log.append(('woke', sim.time))
+
+                        async def c():
+                            if how == 'finished itself':
+                                sim.pid.finish('itself')
+                            try:
+                                await sim.wait(10)
+                            except DSAbortException:
+                                log.append(('caught', sim.time))
+                                return 'caught'
+                            log.append(('woke', sim.time))
+
+                        schedulable = g() if style == 'generator' else c()
+                        try:
+                            p = sim.process(schedulable).schedule(0)
+                            sim.run(1)
+                            if how == 'finish':
+                                p.finish('finished')
+                            elif how == 'fail':
+                                p.fail(KeyError('failed'))
+                            self.assertTrue(p.finished())
+                            kept = (p.value, p.exc)
+                            p.abort()
+                            p.abort(KeyError('custom'))
+                            self.assertEqual(len(sim.now_queue), 0)
+                            sim.run(5)  # before the timeout of the wait (due at 10)
+                            self.assertEqual(log, [])
+                            self.assertEqual((p.value, p.exc), kept)
+                        finally:
+                            schedulable.close()
+
+    def test2_a_returned_process_gets_no_event(self):
+        ''' abort() of a DSLiteProcess which returned queues nothing for the stand-in. '''
+        for style in STYLES:
+            for tq in QUEUES:
+                with self.subTest(style=style, tq=tq.__name__):
+                    sim = _sim(LiteLayer2, tq)
+
+                    def g():
+                        if False:
+                            yield
+                        return 'ret'
+
+                    async def c():
+                        return 'ret'
+
+                    schedulable = g() if style == 'generator' else c()
+                    p = sim.process(schedulable).schedule(0)
+                    sim.run(1)
+                    self.assertEqual((p.finished(), p.value), (True, 'ret'))
+                    n = sim.num_events
+                    p.abort()
+                    self.assertEqual(len(sim.now_queue), 0)
+                    sim.run(5)
+                    self.assertEqual(sim.num_events, n)
+                    self.assertEqual((p.value, p.exc), ('ret', None))
 
 
 if __name__ == '__main__':

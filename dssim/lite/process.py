@@ -262,7 +262,8 @@ class DSLiteProcess(DSComponent, ISubscriber, IFuture):
         (see DSSimulation.cleanup()). Every finish() while the generator is suspended
         or running - e.g. called by another process, also again - removes everything
         queued for the process, as fail() does then: an event queued before must not
-        resume the generator, which events sent later still can.
+        resume the generator, which events sent later still can (abort() does not: it
+        ignores a terminated process).
         '''
         self._finished = True
         self.value = value
@@ -284,6 +285,14 @@ class DSLiteProcess(DSComponent, ISubscriber, IFuture):
         return exc
 
     def abort(self, exc: Optional[Exception] = None) -> None:
+        ''' Abort the process with `exc` (by default a DSAbortException). One which has
+        run none of its code is failed at once. Any other one gets the exception queued
+        (sim.signal()), to be raised at its wait when it is delivered. A terminated
+        process ignores abort() - also one terminated before it started, and one whose
+        generator / coroutine was left waiting or running at its termination, which
+        abort() does not resume. '''
+        if self._finished:
+            return
         if exc is None:
             exc = DSAbortException(self)
         if not self.started() or is_created(self._schedulable):

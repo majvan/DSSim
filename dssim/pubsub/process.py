@@ -340,8 +340,8 @@ class DSProcess(DSFuture, SignalMixin):
         sim.send_object() fails the process with a ValueError itself -
         one raised out of the generator, or the one it gets when the generator runs
         and cannot be resumed (a process it called aborts it) - and abort() does not
-        fail it again. A process which started and is finished ignores abort(), as a
-        finished future does.
+        fail it again. A finished process ignores abort() - also one terminated before
+        it started - as a finished future does.
 
         If the generator terminated its process as it handled the exception - it
         called finish() or fail(), or a process it called did - that termination
@@ -355,13 +355,13 @@ class DSProcess(DSFuture, SignalMixin):
         stays). When the process terminates then - the exception propagated, or it
         caught it and returned - the queues are not searched (see finish()).
         '''
+        if self._finished:
+            return
+        if exc is None:
+            exc = DSAbortException(self)
         if not self.started():
-            if exc is None:
-                exc = DSAbortException(self)
             self.fail(exc)
-        elif not self._finished:
-            if exc is None:
-                exc = DSAbortException(self)
+        else:
             try:
                 self.sim.send_object(self, exc)
             except Exception as e:
